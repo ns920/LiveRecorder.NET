@@ -9,6 +9,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AcfunApi", "AcfunApi\AcfunA
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Acfun.DataBase", "Acfun.DataBase\Acfun.DataBase.csproj", "{FE79918D-3500-48BA-9520-E7CB8C9E067B}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LiveRecorder.Config", "LiveRecorder.Config\LiveRecorder.Config.csproj", "{94F68D19-B19B-4057-BF98-FFA256BD5457}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -27,6 +29,10 @@ Global
 		{FE79918D-3500-48BA-9520-E7CB8C9E067B}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{FE79918D-3500-48BA-9520-E7CB8C9E067B}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{FE79918D-3500-48BA-9520-E7CB8C9E067B}.Release|Any CPU.Build.0 = Release|Any CPU
+		{94F68D19-B19B-4057-BF98-FFA256BD5457}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{94F68D19-B19B-4057-BF98-FFA256BD5457}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{94F68D19-B19B-4057-BF98-FFA256BD5457}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{94F68D19-B19B-4057-BF98-FFA256BD5457}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
