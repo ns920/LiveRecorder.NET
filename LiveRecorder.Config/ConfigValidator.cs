@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace LiveRecorder.Config;
 
 internal static class ConfigValidator
@@ -10,6 +12,7 @@ internal static class ConfigValidator
         config.Streamers ??= new List<StreamerOptions>();
         config.Streamers.RemoveAll(static streamer => streamer is null);
         config.Accounts ??= new AccountsSettings();
+        config.Accounts.DiscordUserId = NormalizeDiscordUserId(config.Accounts.DiscordUserId);
 
         if (config.Interval <= 0)
         {
@@ -96,10 +99,13 @@ internal static class ConfigValidator
             }
         }
 
-        var discordUserId = config.Accounts.DiscordUserId?.Trim();
-        if (!string.IsNullOrEmpty(discordUserId) && !ulong.TryParse(discordUserId, out _))
+        config.Accounts.DiscordUserId = NormalizeDiscordUserId(config.Accounts.DiscordUserId);
+        var discordUserId = config.Accounts.DiscordUserId;
+        if (!string.IsNullOrEmpty(discordUserId) &&
+            (!discordUserId.All(static character => character is >= '0' and <= '9') ||
+             !ulong.TryParse(discordUserId, out _)))
         {
-            errors.Add("Discord 用户 ID 必须是纯数字。");
+            errors.Add("Discord 用户 ID 必须是纯数字 snowflake（通常是 17-20 位），不要填用户名或带 @ 的名称。");
         }
 
         var proxy = config.Proxy?.Trim();
@@ -121,7 +127,7 @@ internal static class ConfigValidator
         config.Accounts.TwitcastingUsername = TrimToNull(config.Accounts.TwitcastingUsername);
         config.Accounts.TwitcastingToken = EmptyToNull(config.Accounts.TwitcastingToken);
         config.Accounts.DiscordToken = EmptyToNull(config.Accounts.DiscordToken);
-        config.Accounts.DiscordUserId = TrimToNull(config.Accounts.DiscordUserId);
+        config.Accounts.DiscordUserId = NormalizeDiscordUserId(config.Accounts.DiscordUserId);
 
         foreach (var streamer in config.Streamers)
         {
@@ -159,6 +165,27 @@ internal static class ConfigValidator
         }
 
         return result.Count == 0 ? null : result;
+    }
+
+    public static string? NormalizeDiscordUserId(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var text = value.Trim();
+        var mention = Regex.Match(text, @"^<@!?(\d+)>$");
+        if (mention.Success)
+        {
+            text = mention.Groups[1].Value;
+        }
+
+        var cleaned = new string(text
+            .Where(static character => !char.IsWhiteSpace(character) &&
+                                       character is not '\u200B' and not '\uFEFF')
+            .ToArray());
+        return cleaned.Length == 0 ? null : cleaned;
     }
 
     public static string? EmptyToNull(string? value)

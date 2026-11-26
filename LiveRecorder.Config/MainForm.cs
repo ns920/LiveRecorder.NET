@@ -1022,7 +1022,7 @@ internal sealed class MainForm : Form
         _discordTokenField.ValueChanged += GlobalFieldChanged;
 
         _discordUserIdField.Caption = "Discord 用户 ID";
-        _discordUserIdField.PlaceholderText = "纯数字";
+        _discordUserIdField.PlaceholderText = "17-20 位数字";
         _discordUserIdField.NumericOnly = true;
         _discordUserIdField.BackColor = Theme.Surface;
         _discordUserIdField.Dock = DockStyle.Top;
@@ -1031,7 +1031,7 @@ internal sealed class MainForm : Form
 
         var note = new Label
         {
-            Text = "Token 会明文显示；Discord 用户 ID 用于接收开播私信。",
+            Text = "Discord 用户 ID 填数字 snowflake（不是用户名）；Token 会明文显示。",
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             Font = Theme.Small,

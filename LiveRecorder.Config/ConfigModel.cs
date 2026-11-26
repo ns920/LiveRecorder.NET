@@ -119,6 +119,12 @@ internal static class AppSettingsFile
         ReadCommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        NumberHandling = JsonNumberHandling.AllowReadingFromString,
+        Converters =
+        {
+            new FlexibleStringJsonConverter(),
+            new FlexibleBooleanJsonConverter(),
+        },
     };
 
     public static AppSettingsDocument Deserialize(string json)

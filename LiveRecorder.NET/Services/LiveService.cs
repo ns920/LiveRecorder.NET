@@ -229,8 +229,11 @@ namespace LiveRecorder.NET.Services
                             // 根据IsNotify判断是否发送通知
                             if (streamer.IsNotify)
                             {
-                                var discordId = _configuration.GetValue<ulong>("accounts:discord_userid", 0);
-                                if (discordId > 0 && _discordService.IsAvailable && !streamer.MessageSend)
+                                var discordUserId = _configuration["accounts:discord_userid"];
+                                if (ulong.TryParse(discordUserId, out var discordId) &&
+                                    discordId > 0 &&
+                                    _discordService.IsAvailable &&
+                                    !streamer.MessageSend)
                                 {
                                     await _discordService.SendDirectMessageAsync(discordId, $"{streamer.Name} ({streamer.Channel})开播了！");
                                     streamer.MessageSend = true;
