@@ -34,25 +34,22 @@ namespace LiveRecorder.NET.Plugins
         {
             string url = $"https://frontendapi.twitcasting.tv/watch/user/{streamer.Channel}";
             #region 设置header
-            var headers = new Dictionary<string, string>();
+            var headers = streamer.CustomHeader is not null
+                ? new Dictionary<string, string>(streamer.CustomHeader, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var accounts = _configuration.GetSection("accounts");
             if (accounts is not null)
             {
                 var account = accounts.GetValue<string>("twitcasting_username");
                 var token = accounts.GetValue<string>("twitcasting_token");
-                if (!string.IsNullOrEmpty(account) && !string.IsNullOrEmpty(token))
+                if (!string.IsNullOrEmpty(account) && !string.IsNullOrEmpty(token) && !headers.ContainsKey("Cookie"))
                 {
-                    headers.Add("Cookie", $"tc_id={account};tc_ss={token};");
+                    headers["Cookie"] = $"tc_id={account};tc_ss={token};";
                 }
             }
 
-            //这种传递方式似乎不对
-            if (!string.IsNullOrEmpty(streamer.LivePassword))
-            {
-                //headers.Add("wpass", $"{CalculatePasswordHash(streamer.LivePassword)}");
-            }
-            headers.Add("Origin", "https://twitcasting.tv/");
-            headers.Add("Referer", $"https://twitcasting.tv/{streamer.Channel}");
+            headers["Origin"] = "https://twitcasting.tv/";
+            headers["Referer"] = $"https://twitcasting.tv/{streamer.Channel}";
             streamer.CustomHeader = headers;
             #endregion 设置header
             var body = new

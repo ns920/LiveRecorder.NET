@@ -21,6 +21,9 @@ internal sealed class AppSettingsDocument
     [JsonPropertyName("streamers")]
     public List<StreamerOptions> Streamers { get; set; } = new();
 
+    [JsonPropertyName("oneTimeTasks")]
+    public List<OneTimeTaskOptions> OneTimeTasks { get; set; } = new();
+
     [JsonPropertyName("proxy")]
     public string? Proxy { get; set; }
 
@@ -36,6 +39,15 @@ internal sealed class AccountsSettings
     [JsonPropertyName("twitcasting_token")]
     public string? TwitcastingToken { get; set; }
 
+    [JsonPropertyName("zaiko_session_file")]
+    public string? ZaikoSessionFile { get; set; }
+
+    [JsonPropertyName("zaiko_cookie")]
+    public string? ZaikoCookie { get; set; }
+
+    [JsonPropertyName("zaiko_cookie_file")]
+    public string? ZaikoCookieFile { get; set; }
+
     [JsonPropertyName("discord_token")]
     public string? DiscordToken { get; set; }
 
@@ -44,6 +56,86 @@ internal sealed class AccountsSettings
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? AdditionalSettings { get; set; }
+}
+
+/// <summary>
+/// 对应主程序中的 OneTimeTaskOptions 配置项（Zaiko / TwitCasting Premier 一次性录制）。
+/// </summary>
+internal sealed class OneTimeTaskOptions
+{
+    [JsonPropertyName("id")]
+    public string? Id { get; set; }
+
+    [JsonPropertyName("type")]
+    public string? Type { get; set; }
+
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("url")]
+    public string? Url { get; set; }
+
+    [JsonPropertyName("quality")]
+    public string Quality { get; set; } = "high";
+
+    [JsonPropertyName("scheduledStartTime")]
+    public string? ScheduledStartTime { get; set; }
+
+    [JsonPropertyName("earlyCheckMinutes")]
+    public int EarlyCheckMinutes { get; set; } = 30;
+
+    [JsonPropertyName("gracePeriodSeconds")]
+    public int GracePeriodSeconds { get; set; } = 180;
+
+    [JsonPropertyName("tokenRefreshSeconds")]
+    public int TokenRefreshSeconds { get; set; } = 240;
+
+    [JsonPropertyName("allowVod")]
+    public bool AllowVod { get; set; } = true;
+
+    [JsonPropertyName("keepRawSegments")]
+    public bool KeepRawSegments { get; set; }
+
+    // TwitCasting Premier 单次覆盖项
+    [JsonPropertyName("tcId")]
+    public string? TcId { get; set; }
+
+    [JsonPropertyName("tcSs")]
+    public string? TcSs { get; set; }
+
+    [JsonPropertyName("livePassword")]
+    public string? LivePassword { get; set; }
+
+    [JsonPropertyName("extraCookie")]
+    public string? ExtraCookie { get; set; }
+
+    // Zaiko 单次覆盖项
+    [JsonPropertyName("zaikoSessionFile")]
+    public string? ZaikoSessionFile { get; set; }
+
+    [JsonPropertyName("cookie")]
+    public string? Cookie { get; set; }
+
+    [JsonPropertyName("cookieFile")]
+    public string? CookieFile { get; set; }
+
+    [JsonPropertyName("isNotify")]
+    public bool IsNotify { get; set; } = true;
+
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalSettings { get; set; }
+
+    public OneTimeTaskOptions Clone()
+    {
+        var clone = (OneTimeTaskOptions)MemberwiseClone();
+        clone.AdditionalSettings = AdditionalSettings is null
+            ? null
+            : new Dictionary<string, JsonElement>(AdditionalSettings);
+        return clone;
+    }
 }
 
 /// <summary>

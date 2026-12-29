@@ -5,12 +5,15 @@ namespace LiveRecorder.Config;
 internal static class ConfigValidator
 {
     public static readonly string[] KnownPlatformTypes = { "twitcasting", "acfun", "acfunmain" };
+    public static readonly string[] KnownOneTimePlatformTypes = { "zaiko", "twitcasting_premier" };
     public static readonly string[] Qualities = { "high", "medium", "low" };
 
     public static void Normalize(AppSettingsDocument config)
     {
         config.Streamers ??= new List<StreamerOptions>();
         config.Streamers.RemoveAll(static streamer => streamer is null);
+        config.OneTimeTasks ??= new List<OneTimeTaskOptions>();
+        config.OneTimeTasks.RemoveAll(static task => task is null);
         config.Accounts ??= new AccountsSettings();
         config.Accounts.DiscordUserId = NormalizeDiscordUserId(config.Accounts.DiscordUserId);
 
@@ -32,6 +35,32 @@ internal static class ConfigValidator
 
             streamer.CustomHeader = NormalizeHeaders(streamer.CustomHeader);
         }
+
+        foreach (var task in config.OneTimeTasks)
+        {
+            task.Id = task.Id?.Trim();
+            if (string.IsNullOrWhiteSpace(task.Id))
+            {
+                task.Id = "task-" + Guid.NewGuid().ToString("N")[..10];
+            }
+
+            task.Type = task.Type?.Trim().ToLowerInvariant() ?? string.Empty;
+            task.Name = task.Name?.Trim() ?? string.Empty;
+            task.Url = task.Url?.Trim() ?? string.Empty;
+            task.Quality = NormalizeQuality(task.Quality);
+            if (task.EarlyCheckMinutes < 0)
+            {
+                task.EarlyCheckMinutes = 30;
+            }
+            if (task.GracePeriodSeconds < 0)
+            {
+                task.GracePeriodSeconds = 180;
+            }
+            if (task.TokenRefreshSeconds < 30)
+            {
+                task.TokenRefreshSeconds = 240;
+            }
+        }
     }
 
     /// <summary>
@@ -41,6 +70,8 @@ internal static class ConfigValidator
     {
         config.Streamers ??= new List<StreamerOptions>();
         config.Streamers.RemoveAll(static streamer => streamer is null);
+        config.OneTimeTasks ??= new List<OneTimeTaskOptions>();
+        config.OneTimeTasks.RemoveAll(static task => task is null);
         config.Accounts ??= new AccountsSettings();
 
         var errors = new List<string>();
@@ -68,13 +99,13 @@ internal static class ConfigValidator
             var hasError = false;
             if (streamer.Type.Length == 0)
             {
-                errors.Add($"第 {i + 1} 个主播：平台类型不能为空。");
+                errors.Add($"第 {i + 1} 个长期监视主播：平台类型不能为空。");
                 hasError = true;
             }
 
             if (streamer.Channel.Length == 0)
             {
-                errors.Add($"第 {i + 1} 个主播：频道不能为空。");
+                errors.Add($"第 {i + 1} 个长期监视主播：频道不能为空。");
                 hasError = true;
             }
 
@@ -91,11 +122,54 @@ internal static class ConfigValidator
             var key = $"{streamer.Type}\u0001{streamer.Channel}";
             if (seen.TryGetValue(key, out var firstIndex))
             {
-                errors.Add($"第 {i + 1} 个主播与第 {firstIndex + 1} 个重复：{streamer.Type} / {streamer.Channel}。");
+                errors.Add($"第 {i + 1} 个长期监视主播与第 {firstIndex + 1} 个重复：{streamer.Type} / {streamer.Channel}。");
             }
             else
             {
                 seen[key] = i;
+            }
+        }
+
+        var seenTaskIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < config.OneTimeTasks.Count; i++)
+        {
+            var task = config.OneTimeTasks[i];
+            task.Id = string.IsNullOrWhiteSpace(task.Id)
+                ? "task-" + Guid.NewGuid().ToString("N")[..10]
+                : task.Id.Trim();
+            task.Type = task.Type?.Trim().ToLowerInvariant() ?? string.Empty;
+            task.Name = task.Name?.Trim() ?? string.Empty;
+            task.Url = task.Url?.Trim() ?? string.Empty;
+            task.Quality = NormalizeQuality(task.Quality);
+
+            if (task.Type.Length == 0)
+            {
+                errors.Add($"第 {i + 1} 个一次性任务：平台类型不能为空。");
+            }
+
+            if (task.Url.Length == 0)
+            {
+                errors.Add($"第 {i + 1} 个一次性任务：演出 URL 不能为空。");
+            }
+
+            if (task.Name.Length == 0)
+            {
+                task.Name = DeriveTaskName(task.Type, task.Url, task.Id);
+            }
+
+            if (!string.IsNullOrWhiteSpace(task.ScheduledStartTime) &&
+                !DateTimeOffset.TryParse(task.ScheduledStartTime.Trim(), out _))
+            {
+                errors.Add($"第 {i + 1} 个一次性任务（{task.Name}）：预约开演时间格式无效，请使用如 2026-12-30T18:00:00+09:00。");
+            }
+
+            if (seenTaskIds.TryGetValue(task.Id, out var dupIdx))
+            {
+                errors.Add($"第 {i + 1} 个一次性任务与第 {dupIdx + 1} 个任务 ID 重复：{task.Id}。");
+            }
+            else
+            {
+                seenTaskIds[task.Id] = i;
             }
         }
 
@@ -126,6 +200,9 @@ internal static class ConfigValidator
         config.Accounts ??= new AccountsSettings();
         config.Accounts.TwitcastingUsername = TrimToNull(config.Accounts.TwitcastingUsername);
         config.Accounts.TwitcastingToken = EmptyToNull(config.Accounts.TwitcastingToken);
+        config.Accounts.ZaikoSessionFile = TrimToNull(config.Accounts.ZaikoSessionFile);
+        config.Accounts.ZaikoCookie = TrimToNull(config.Accounts.ZaikoCookie);
+        config.Accounts.ZaikoCookieFile = TrimToNull(config.Accounts.ZaikoCookieFile);
         config.Accounts.DiscordToken = EmptyToNull(config.Accounts.DiscordToken);
         config.Accounts.DiscordUserId = NormalizeDiscordUserId(config.Accounts.DiscordUserId);
 
@@ -137,6 +214,31 @@ internal static class ConfigValidator
             streamer.LivePassword = EmptyToNull(streamer.LivePassword);
             streamer.CustomHeader = NormalizeHeaders(streamer.CustomHeader);
         }
+
+        foreach (var task in config.OneTimeTasks)
+        {
+            task.ScheduledStartTime = TrimToNull(task.ScheduledStartTime);
+            task.TcId = TrimToNull(task.TcId);
+            task.TcSs = EmptyToNull(task.TcSs);
+            task.LivePassword = EmptyToNull(task.LivePassword);
+            task.ExtraCookie = TrimToNull(task.ExtraCookie);
+            task.ZaikoSessionFile = TrimToNull(task.ZaikoSessionFile);
+            task.Cookie = TrimToNull(task.Cookie);
+            task.CookieFile = TrimToNull(task.CookieFile);
+        }
+    }
+
+    public static string DeriveTaskName(string? type, string? url, string? fallbackId)
+    {
+        if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+        {
+            var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length > 0)
+            {
+                return $"{Theme.PlatformLabel(type)}_{segments[^1]}";
+            }
+        }
+        return string.IsNullOrWhiteSpace(fallbackId) ? "一次性录制任务" : fallbackId;
     }
 
     public static string NormalizeQuality(string? quality)

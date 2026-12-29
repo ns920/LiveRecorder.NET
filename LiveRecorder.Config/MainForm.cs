@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace LiveRecorder.Config;
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private static class Glyphs
     {
@@ -179,6 +179,7 @@ internal sealed class MainForm : Form
         _root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
+        InitializeOneTimeModule();
         BuildTopBar();
         BuildSidebar();
         BuildContentPages();
@@ -339,17 +340,18 @@ internal sealed class MainForm : Form
 
         _sidebarLayout.Dock = DockStyle.Fill;
         _sidebarLayout.ColumnCount = 1;
-        _sidebarLayout.RowCount = 4;
+        _sidebarLayout.RowCount = 5;
         _sidebarLayout.BackColor = Theme.Sidebar;
         _sidebarLayout.Margin = Padding.Empty;
         _sidebarLayout.Padding = Padding.Empty;
         _sidebarLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _sidebarLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _sidebarLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _sidebarLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _sidebarLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _sidebarLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        _streamerTitle.Text = "主播";
+        _streamerTitle.Text = "长期监视";
         _streamerTitle.Font = Theme.CreateFont(13F, FontStyle.Bold);
         _streamerTitle.ForeColor = Color.White;
         _streamerTitle.BackColor = Theme.Sidebar;
@@ -386,7 +388,17 @@ internal sealed class MainForm : Form
         _addButton.AutoSize = false;
         _addButton.Anchor = AnchorStyles.Right;
         _addButton.Margin = Padding.Empty;
-        _addButton.Click += (_, _) => AddStreamer();
+        _addButton.Click += (_, _) =>
+        {
+            if (_isOneTimeMode)
+            {
+                AddOneTimeTask();
+            }
+            else
+            {
+                AddStreamer();
+            }
+        };
 
         var header = new TableLayoutPanel
         {
@@ -414,7 +426,17 @@ internal sealed class MainForm : Form
         _searchField.TextForeColor = Color.White;
         _searchField.CaptionColor = Theme.SidebarMuted;
         _searchField.Margin = new Padding(0, 14, 0, 12);
-        _searchField.ValueChanged += (_, _) => ApplySearchFilter();
+        _searchField.ValueChanged += (_, _) =>
+        {
+            if (_isOneTimeMode)
+            {
+                ApplyOneTimeSearchFilter();
+            }
+            else
+            {
+                ApplySearchFilter();
+            }
+        };
 
         var listHost = new Panel
         {
@@ -442,6 +464,7 @@ internal sealed class MainForm : Form
         _sidebarEmptyLabel.Text = "还没有主播\r\n点击上方「添加」开始";
 
         listHost.Controls.Add(_streamerFlow);
+        listHost.Controls.Add(_oneTimeFlow);
         listHost.Controls.Add(_sidebarEmptyLabel);
         _sidebarEmptyLabel.BringToFront();
 
@@ -520,10 +543,11 @@ internal sealed class MainForm : Form
         footer.Controls.Add(_globalNavButton, 0, 1);
         footer.Controls.Add(bottomRow, 0, 2);
 
-        _sidebarLayout.Controls.Add(header, 0, 0);
-        _sidebarLayout.Controls.Add(_searchField, 0, 1);
-        _sidebarLayout.Controls.Add(listHost, 0, 2);
-        _sidebarLayout.Controls.Add(footer, 0, 3);
+        _sidebarLayout.Controls.Add(_moduleSwitch, 0, 0);
+        _sidebarLayout.Controls.Add(header, 0, 1);
+        _sidebarLayout.Controls.Add(_searchField, 0, 2);
+        _sidebarLayout.Controls.Add(listHost, 0, 3);
+        _sidebarLayout.Controls.Add(footer, 0, 4);
         _sidebar.Controls.Add(_sidebarLayout);
     }
 
@@ -543,6 +567,8 @@ internal sealed class MainForm : Form
         _emptyPage.Visible = false;
 
         _contentHost.Controls.Add(_detailFlow);
+        _contentHost.Controls.Add(_oneTimeDetailFlow);
+        _contentHost.Controls.Add(_oneTimeEmptyPage);
         _contentHost.Controls.Add(_globalFlow);
         _contentHost.Controls.Add(_emptyPage);
     }
@@ -948,6 +974,7 @@ internal sealed class MainForm : Form
         _globalFlow.Controls.Add(_globalHeader);
         _globalFlow.Controls.Add(_runCard);
         _globalFlow.Controls.Add(_globalAccountsCard);
+        _globalFlow.Controls.Add(_globalZaikoCard);
         _globalFlow.Controls.Add(_configFileCard);
     }
 
@@ -1377,26 +1404,32 @@ internal sealed class MainForm : Form
             _streamerFlow.ResumeLayout();
         }
 
-        _streamerCount.Text = $"{_config.Streamers.Count} 位主播";
+        if (!_isOneTimeMode)
+        {
+            _streamerCount.Text = $"{_config.Streamers.Count} 位主播";
+            ApplySearchFilter();
+        }
         ResizeStreamerCards();
-        ApplySearchFilter();
 
-        if (previous is not null && _config.Streamers.Contains(previous))
+        if (!_isOneTimeMode)
         {
-            SelectStreamer(previous);
-        }
-        else if (_config.Streamers.Count > 0)
-        {
-            SelectStreamer(_config.Streamers[0]);
-        }
-        else
-        {
-            SelectStreamer(null);
-        }
+            if (previous is not null && _config.Streamers.Contains(previous))
+            {
+                SelectStreamer(previous);
+            }
+            else if (_config.Streamers.Count > 0)
+            {
+                SelectStreamer(_config.Streamers[0]);
+            }
+            else
+            {
+                SelectStreamer(null);
+            }
 
-        if (preservePage && wasGlobal)
-        {
-            ShowGlobalPage();
+            if (preservePage && wasGlobal)
+            {
+                ShowGlobalPage();
+            }
         }
     }
 
@@ -1433,6 +1466,7 @@ internal sealed class MainForm : Form
         _globalHeader.Width = width;
         _runCard.Width = width;
         _globalAccountsCard.Width = width;
+        _globalZaikoCard.Width = width;
         _configFileCard.Width = width;
     }
 
@@ -1489,11 +1523,17 @@ internal sealed class MainForm : Form
     private void ShowPage(Control page)
     {
         _detailFlow.Visible = ReferenceEquals(page, _detailFlow);
+        _oneTimeDetailFlow.Visible = ReferenceEquals(page, _oneTimeDetailFlow);
+        _oneTimeEmptyPage.Visible = ReferenceEquals(page, _oneTimeEmptyPage);
         _globalFlow.Visible = ReferenceEquals(page, _globalFlow);
         _emptyPage.Visible = ReferenceEquals(page, _emptyPage);
         if (ReferenceEquals(page, _emptyPage))
         {
             CenterEmptyCard();
+        }
+        else if (ReferenceEquals(page, _oneTimeEmptyPage))
+        {
+            CenterOneTimeEmptyCard();
         }
     }
 
@@ -1503,6 +1543,12 @@ internal sealed class MainForm : Form
         foreach (var card in _streamerFlow.Controls.OfType<StreamerCard>())
         {
             card.Selected = detailVisible && ReferenceEquals(card.Streamer, _selectedStreamer);
+        }
+
+        var oneTimeVisible = _oneTimeDetailFlow.Visible;
+        foreach (var card in _oneTimeFlow.Controls.OfType<OneTimeTaskCard>())
+        {
+            card.Selected = oneTimeVisible && ReferenceEquals(card.TaskItem, _selectedOneTimeTask);
         }
     }
 
@@ -1860,6 +1906,7 @@ internal sealed class MainForm : Form
         _config.Accounts.TwitcastingToken = ConfigValidator.EmptyToNull(_twitcastingTokenField.Value);
         _config.Accounts.DiscordToken = ConfigValidator.EmptyToNull(_discordTokenField.Value);
         _config.Accounts.DiscordUserId = ConfigValidator.TrimToNull(_discordUserIdField.Value);
+        SyncOneTimeGlobalsFromFields();
         MarkDirty();
     }
 
@@ -1876,6 +1923,7 @@ internal sealed class MainForm : Form
             _twitcastingTokenField.Value = accounts.TwitcastingToken ?? string.Empty;
             _discordTokenField.Value = accounts.DiscordToken ?? string.Empty;
             _discordUserIdField.Value = accounts.DiscordUserId ?? string.Empty;
+            BindOneTimeGlobals();
             _configPathValue.Text = _configPath;
         }
         finally
@@ -1962,6 +2010,7 @@ internal sealed class MainForm : Form
         _emptyCard.Padding = new Padding(S(34), S(30), S(34), S(30));
         _emptyAddButton.Size = new Size(S(160), S(46));
 
+        ApplyOneTimeDpiLayout(S);
         ResizeStreamerCards();
         ResizeDetailLayout();
         ResizeGlobalLayout();
@@ -1994,6 +2043,7 @@ internal sealed class MainForm : Form
             ConfigValidator.Normalize(_config);
             _dirty = false;
             RefreshStreamerCards(preservePage: true);
+            RefreshOneTimeCards(preservePage: true);
             BindGlobals();
             UpdateDirtyState("读取失败", StatusTone.Danger);
             return;
@@ -2006,6 +2056,7 @@ internal sealed class MainForm : Form
             _config = config;
             _dirty = !exists;
             RefreshStreamerCards(preservePage: true);
+            RefreshOneTimeCards(preservePage: true);
             BindGlobals();
             UpdateDirtyState(
                 exists ? "已保存" : "未保存",
@@ -2022,6 +2073,7 @@ internal sealed class MainForm : Form
             ConfigValidator.Normalize(_config);
             _dirty = false;
             RefreshStreamerCards(preservePage: true);
+            RefreshOneTimeCards(preservePage: true);
             BindGlobals();
             UpdateDirtyState("配置错误", StatusTone.Danger);
             ShowJsonError(ex);
@@ -2032,6 +2084,7 @@ internal sealed class MainForm : Form
             ConfigValidator.Normalize(_config);
             _dirty = false;
             RefreshStreamerCards(preservePage: true);
+            RefreshOneTimeCards(preservePage: true);
             BindGlobals();
             UpdateDirtyState("加载失败", StatusTone.Danger);
             ShowModernError("加载配置失败", ex.Message);
@@ -2088,6 +2141,7 @@ internal sealed class MainForm : Form
         _config.Accounts.TwitcastingToken = ConfigValidator.EmptyToNull(_twitcastingTokenField.Value);
         _config.Accounts.DiscordToken = ConfigValidator.EmptyToNull(_discordTokenField.Value);
         _config.Accounts.DiscordUserId = ConfigValidator.TrimToNull(_discordUserIdField.Value);
+        SyncOneTimeGlobalsFromFields();
 
         if (_selectedStreamer is not null)
         {
@@ -2126,7 +2180,9 @@ internal sealed class MainForm : Form
             _dirty = false;
             BindGlobals();
             var selected = _selectedStreamer;
+            var selectedOneTime = _selectedOneTimeTask;
             RefreshStreamerCards(selected, preservePage: true);
+            RefreshOneTimeCards(selectedOneTime, preservePage: true);
             UpdateDirtyState("已保存", StatusTone.Success);
             return true;
         }

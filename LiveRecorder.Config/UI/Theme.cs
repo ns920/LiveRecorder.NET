@@ -147,6 +147,8 @@ internal static class Theme
         return platform?.Trim().ToLowerInvariant() switch
         {
             "twitcasting" => (ColorFromHex("#0EA5E9"), ColorFromHex("#2563EB")),
+            "twitcasting_premier" => (ColorFromHex("#0284C7"), ColorFromHex("#4F46E5")),
+            "zaiko" => (ColorFromHex("#EC4899"), ColorFromHex("#8B5CF6")),
             "acfun" => (ColorFromHex("#F59E0B"), ColorFromHex("#EA580C")),
             "acfunmain" => (ColorFromHex("#8B5CF6"), ColorFromHex("#6D28D9")),
             _ => (Accent, AccentEnd),
@@ -158,6 +160,8 @@ internal static class Theme
         return platform?.Trim().ToLowerInvariant() switch
         {
             "twitcasting" => "Twitcasting",
+            "twitcasting_premier" => "TC Premier",
+            "zaiko" => "Zaiko",
             "acfun" => "AcFun",
             "acfunmain" => "AcFun 主站",
             _ => string.IsNullOrWhiteSpace(platform) ? "未设置平台" : platform!.Trim(),

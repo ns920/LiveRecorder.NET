@@ -6,7 +6,9 @@ using Discord.Net.WebSockets;
 using Discord.WebSocket;
 using LiveRecorder.NET.Data;
 using LiveRecorder.NET.IServices;
+using LiveRecorder.NET.Plugins.OneTime;
 using LiveRecorder.NET.Services;
+using LiveRecorder.NET.Services.Recording;
 using LiveRecorder.NET.Services.Singleton;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -65,14 +67,16 @@ namespace LiveRecorder.NET
                     config.AddEnvironmentVariables();
                 })
                 .UseSerilog() // 使用Serilog作为日志提供程序
-                .ConfigureServices(async (hostContext, services) =>
+                .ConfigureServices((hostContext, services) =>
                 {
                     ConfigureProxy(hostContext, services); // 配置代理
                     ConfigureDataBase(hostContext, services);//配置数据库
                     // 注册所有实现IWebsiteService的插件
                     RegisterWebsiteServices(services);
+                    RegisterOneTimeRecordingServices(services);
                     RegisterDiscordServices(services);
                     services.AddHostedService<LiveService>();
+                    services.AddHostedService<OneTimeRecordHostedService>();
                     services.AddSingleton<AcfunApiRequest>();
                     RegisterSingletonServices(services);
 
@@ -198,12 +202,40 @@ namespace LiveRecorder.NET
                 SQLitePCL.Batteries.Init();
                 options.UseSqlite("Data Source=./acfunlive.db;");
             });
+            services.AddDbContextFactory<RecorderDbContext>(options =>
+            {
+                SQLitePCL.Batteries.Init();
+                options.UseSqlite("Data Source=./recorder.db;");
+            });
             services.AddScoped<AutoMigrations>();
             //DI获取迁移类
-            IServiceProvider provider = services.BuildServiceProvider();
-            AutoMigrations autoMigrations = provider.GetRequiredService<AutoMigrations>();
+            using var provider = services.BuildServiceProvider();
+            var autoMigrations = provider.GetRequiredService<AutoMigrations>();
             //自动执行迁移
             autoMigrations.CommitMigrations();
+
+            // 初始化一次性任务状态库 recorder.db
+            var recorderFactory = provider.GetRequiredService<IDbContextFactory<RecorderDbContext>>();
+            using var recorderDb = recorderFactory.CreateDbContext();
+            recorderDb.Database.EnsureCreated();
+            try
+            {
+                recorderDb.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL;");
+                recorderDb.Database.ExecuteSqlRaw("PRAGMA busy_timeout=5000;");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "初始化 recorder.db WAL 模式失败，将使用默认日志模式");
+            }
+        }
+
+        private static void RegisterOneTimeRecordingServices(IServiceCollection services)
+        {
+            services.AddSingleton<NativeHlsRecorderService>();
+            services.AddSingleton<NativeWsRecorder>();
+            services.AddSingleton<ZaikoSessionManager>();
+            services.AddSingleton<IOneTimePlatformProvider, TwitcastingPremierProvider>();
+            services.AddSingleton<IOneTimePlatformProvider, ZaikoProvider>();
         }
 
     }
