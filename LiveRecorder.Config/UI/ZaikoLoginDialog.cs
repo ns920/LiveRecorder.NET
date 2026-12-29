@@ -19,6 +19,7 @@ internal sealed class ZaikoSessionDocument
 {
     public string Platform { get; set; } = "zaiko";
     public string? AccountLabel { get; set; }
+    public string? UserAgent { get; set; }
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
     public List<ZaikoStoredCookie> Cookies { get; set; } = new();
 }
@@ -198,13 +199,15 @@ internal sealed class ZaikoLoginDialog : Form
         _saveCookieButton.Enabled = false;
         try
         {
-            var rawCookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync("https://zaiko.io");
+            // 传入空字符串获取全量 Cookie，再筛选 zaiko.io 与 zaiko.services（避免漏掉品牌子域或 live.zaiko.services 的 Cookie）
+            var rawCookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(string.Empty);
             var stored = new List<ZaikoStoredCookie>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var c in rawCookies)
             {
-                if (!c.Domain.Contains("zaiko.io", StringComparison.OrdinalIgnoreCase))
+                if (!c.Domain.Contains("zaiko.io", StringComparison.OrdinalIgnoreCase) &&
+                    !c.Domain.Contains("zaiko.services", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -258,9 +261,21 @@ internal sealed class ZaikoLoginDialog : Form
                 }
             }
 
+            string? userAgent = null;
+            try
+            {
+                var uaJson = await _webView.CoreWebView2.ExecuteScriptAsync("navigator.userAgent");
+                userAgent = JsonSerializer.Deserialize<string>(uaJson);
+            }
+            catch
+            {
+                // 忽略 UA 读取失败
+            }
+
             var doc = new ZaikoSessionDocument
             {
                 Platform = "zaiko",
+                UserAgent = userAgent,
                 UpdatedAtUtc = DateTime.UtcNow,
                 Cookies = stored,
             };

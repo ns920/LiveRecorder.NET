@@ -29,6 +29,8 @@ namespace LiveRecorder.NET.Services.Recording
         public int PartIndex { get; init; } = 1;
         public int TokenRefreshSeconds { get; init; } = 240;
         public DateTimeOffset? InitialTokenExpiresAt { get; init; }
+        public string? InitialJwtPathRoot { get; init; }
+        public Func<M3u8Segment, bool>? ShouldSkipSegment { get; init; }
         public Func<bool, CancellationToken, Task<OneTimeProbeResult?>>? RefreshStreamAsync { get; init; }
     }
 
@@ -69,6 +71,7 @@ namespace LiveRecorder.NET.Services.Recording
             {
                 Headers = new Dictionary<string, string>(request.Headers, StringComparer.OrdinalIgnoreCase),
                 CookieHeader = request.CookieHeader,
+                CurrentJwtPathRoot = request.InitialJwtPathRoot,
                 NextRefreshAtUtc = ComputeNextRefreshUtc(request.InitialTokenExpiresAt, request.TokenRefreshSeconds)
             };
 
@@ -294,6 +297,12 @@ namespace LiveRecorder.NET.Services.Recording
                     var newSegments = new List<M3u8Segment>();
                     foreach (var seg in currentPlaylist.Segments)
                     {
+                        if (request.ShouldSkipSegment?.Invoke(seg) == true)
+                        {
+                            seenSequences.Add(seg.Sequence);
+                            continue;
+                        }
+
                         var segKey = seg.Uri.AbsoluteUri;
                         if (seenSequences.Contains(seg.Sequence) || recentUriSet.Contains(segKey))
                         {
@@ -339,6 +348,23 @@ namespace LiveRecorder.NET.Services.Recording
                                 request,
                                 isAudioTrack,
                                 cancellationToken);
+
+                            if (segData.AuthFailed && request.RefreshStreamAsync != null)
+                            {
+                                var refreshedOk = await TryRefreshStreamStateAsync(client, request, state, force: true, cancellationToken);
+                                if (refreshedOk)
+                                {
+                                    var rewrittenSeg = RewriteSegmentIfRootChanged(seg, state);
+                                    segData = await DownloadSegmentDataAsync(
+                                        client,
+                                        rewrittenSeg,
+                                        keyCache,
+                                        state,
+                                        request,
+                                        isAudioTrack,
+                                        cancellationToken);
+                                }
+                            }
 
                             if (segData.AuthFailed)
                             {
@@ -494,7 +520,10 @@ namespace LiveRecorder.NET.Services.Recording
             CancellationToken cancellationToken)
         {
             var startedAt = DateTime.UtcNow;
-            var totalSegments = initialPlaylist.Segments.Count;
+            var filteredSegments = request.ShouldSkipSegment != null
+                ? initialPlaylist.Segments.Where(s => !request.ShouldSkipSegment(s)).ToArray()
+                : initialPlaylist.Segments.ToArray();
+            var totalSegments = filteredSegments.Length;
             if (totalSegments == 0)
             {
                 return new RecordingSegmentResult
@@ -504,11 +533,11 @@ namespace LiveRecorder.NET.Services.Recording
                 };
             }
 
-            var trackTag = isAudioTrack ? "audio" : "video";
+            var trackTag = isAudioTrack ? $"part{request.PartIndex:D2}_audio" : $"part{request.PartIndex:D2}_video";
             var chunkDir = Path.Combine(request.WorkDirectory, $"vod_chunks_{trackTag}");
             Directory.CreateDirectory(chunkDir);
 
-            var currentSegments = initialPlaylist.Segments.ToArray();
+            var currentSegments = filteredSegments;
             var keyCache = new ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal);
             var segmentsLock = new object();
             var concurrency = new SemaphoreSlim(4, 4);
@@ -590,7 +619,7 @@ namespace LiveRecorder.NET.Services.Recording
                         M3u8Segment seg;
                         lock (segmentsLock)
                         {
-                            seg = currentSegments[idx];
+                            seg = RewriteSegmentIfRootChanged(currentSegments[idx], state);
                         }
 
                         var result = await DownloadSegmentDataAsync(
@@ -602,27 +631,27 @@ namespace LiveRecorder.NET.Services.Recording
                             isAudioTrack,
                             cancellationToken);
 
-                        // 若遇到 401/403，刷新一次 VOD 列表并重试该分片
+                        // 若遇到 401/403，刷新一次 Token/VOD 列表（支持 Zaiko JWT 路径根热替换）并重试该分片
                         if (result.AuthFailed && request.RefreshStreamAsync != null)
                         {
                             var refreshed = await TryRefreshVodSegmentsAsync(client, request, state, isAudioTrack, force: true, cancellationToken);
-                            if (refreshed != null && refreshed.Length == totalSegments)
+                            lock (segmentsLock)
                             {
-                                lock (segmentsLock)
+                                if (refreshed != null && refreshed.Length == totalSegments)
                                 {
                                     currentSegments = refreshed;
-                                    seg = currentSegments[idx];
                                 }
-
-                                result = await DownloadSegmentDataAsync(
-                                    client,
-                                    seg,
-                                    keyCache,
-                                    state,
-                                    request,
-                                    isAudioTrack,
-                                    cancellationToken);
+                                seg = RewriteSegmentIfRootChanged(currentSegments[idx], state);
                             }
+
+                            result = await DownloadSegmentDataAsync(
+                                client,
+                                seg,
+                                keyCache,
+                                state,
+                                request,
+                                isAudioTrack,
+                                cancellationToken);
                         }
 
                         if (result.AuthFailed)
@@ -853,31 +882,57 @@ namespace LiveRecorder.NET.Services.Recording
                     state.CookieHeader = refreshed.CookieHeader;
                 }
 
-                var newRootUri = new Uri(refreshed.StreamUrl);
-                var rootFetch = await FetchPlaylistOnceAsync(client, newRootUri, state, cancellationToken);
-                if (rootFetch.Playlist != null)
+                var oldJwtRoot = state.CurrentJwtPathRoot;
+                var newJwtRoot = refreshed.JwtPathRoot;
+                if (!string.IsNullOrWhiteSpace(oldJwtRoot) &&
+                    !string.IsNullOrWhiteSpace(newJwtRoot) &&
+                    !string.Equals(oldJwtRoot, newJwtRoot, StringComparison.Ordinal))
                 {
-                    if (rootFetch.Playlist.IsMaster)
+                    state.PreviousJwtPathRoots.Add(oldJwtRoot);
+                    state.CurrentJwtPathRoot = newJwtRoot;
+
+                    if (state.VideoMediaUri != null)
                     {
-                        var variant = rootFetch.Playlist.SelectVariant(request.Quality);
-                        if (variant != null)
-                        {
-                            state.VideoMediaUri = variant.Uri;
-                            var audio = rootFetch.Playlist.SelectAudioRendition(variant);
-                            if (audio?.Uri != null)
-                            {
-                                state.AudioMediaUri = audio.Uri;
-                            }
-                        }
+                        state.VideoMediaUri = RewriteUriRoot(state.VideoMediaUri, oldJwtRoot, newJwtRoot);
                     }
-                    else
+                    if (state.AudioMediaUri != null)
                     {
-                        state.VideoMediaUri = rootFetch.ResolvedUri ?? newRootUri;
+                        state.AudioMediaUri = RewriteUriRoot(state.AudioMediaUri, oldJwtRoot, newJwtRoot);
                     }
                 }
                 else
                 {
-                    state.VideoMediaUri = newRootUri;
+                    if (!string.IsNullOrWhiteSpace(newJwtRoot))
+                    {
+                        state.CurrentJwtPathRoot = newJwtRoot;
+                    }
+
+                    var newRootUri = new Uri(refreshed.StreamUrl);
+                    var rootFetch = await FetchPlaylistOnceAsync(client, newRootUri, state, cancellationToken);
+                    if (rootFetch.Playlist != null)
+                    {
+                        if (rootFetch.Playlist.IsMaster)
+                        {
+                            var variant = rootFetch.Playlist.SelectVariant(request.Quality);
+                            if (variant != null)
+                            {
+                                state.VideoMediaUri = variant.Uri;
+                                var audio = rootFetch.Playlist.SelectAudioRendition(variant);
+                                if (audio?.Uri != null)
+                                {
+                                    state.AudioMediaUri = audio.Uri;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            state.VideoMediaUri = rootFetch.ResolvedUri ?? newRootUri;
+                        }
+                    }
+                    else
+                    {
+                        state.VideoMediaUri = newRootUri;
+                    }
                 }
 
                 if (!string.IsNullOrWhiteSpace(refreshed.AudioStreamUrl))
@@ -1197,9 +1252,70 @@ namespace LiveRecorder.NET.Services.Recording
                 return fallback;
             }
 
-            var proactive = expiresAt.Value.UtcDateTime.AddSeconds(-60);
-            var minAllowed = DateTime.UtcNow.AddSeconds(30);
-            return proactive > minAllowed ? proactive : minAllowed;
+            var remainingSec = (expiresAt.Value.UtcDateTime - DateTime.UtcNow).TotalSeconds;
+            if (remainingSec <= 30)
+            {
+                return DateTime.UtcNow.AddSeconds(15);
+            }
+
+            // 对齐 Zaiko 刷新策略：剩余时间的一半与「到期前 120 秒」取更早者，同时不短于 30 秒且不超过默认刷新上限
+            var targetDelay = Math.Min(remainingSec / 2.0, Math.Max(30.0, remainingSec - 120.0));
+            targetDelay = Math.Clamp(targetDelay, 30.0, Math.Max(60.0, defaultRefreshSeconds));
+            return DateTime.UtcNow.AddSeconds(targetDelay);
+        }
+
+        private static M3u8Segment RewriteSegmentIfRootChanged(M3u8Segment segment, MutableStreamState state)
+        {
+            var currentRoot = state.CurrentJwtPathRoot;
+            if (string.IsNullOrWhiteSpace(currentRoot) || state.PreviousJwtPathRoots.Count == 0)
+            {
+                return segment;
+            }
+
+            var newUri = segment.Uri;
+            var newMapUri = segment.InitMapUri;
+            var changed = false;
+
+            foreach (var oldRoot in state.PreviousJwtPathRoots)
+            {
+                if (newUri.AbsoluteUri.StartsWith(oldRoot, StringComparison.Ordinal))
+                {
+                    newUri = RewriteUriRoot(newUri, oldRoot, currentRoot);
+                    changed = true;
+                }
+                if (newMapUri != null && newMapUri.AbsoluteUri.StartsWith(oldRoot, StringComparison.Ordinal))
+                {
+                    newMapUri = RewriteUriRoot(newMapUri, oldRoot, currentRoot);
+                    changed = true;
+                }
+            }
+
+            if (!changed)
+            {
+                return segment;
+            }
+
+            return new M3u8Segment
+            {
+                Sequence = segment.Sequence,
+                Uri = newUri,
+                Duration = segment.Duration,
+                Discontinuity = segment.Discontinuity,
+                InitMapUri = newMapUri,
+                InitMapByteRange = segment.InitMapByteRange,
+                Key = segment.Key,
+                ByteRange = segment.ByteRange
+            };
+        }
+
+        private static Uri RewriteUriRoot(Uri uri, string oldRoot, string newRoot)
+        {
+            var raw = uri.AbsoluteUri;
+            if (raw.StartsWith(oldRoot, StringComparison.Ordinal))
+            {
+                return new Uri(newRoot + raw[oldRoot.Length..]);
+            }
+            return uri;
         }
 
         private static string DetectSegmentExtension(M3u8Playlist playlist)
@@ -1247,6 +1363,8 @@ namespace LiveRecorder.NET.Services.Recording
             public string? CookieHeader { get; set; }
             public Uri? VideoMediaUri { get; set; }
             public Uri? AudioMediaUri { get; set; }
+            public string? CurrentJwtPathRoot { get; set; }
+            public HashSet<string> PreviousJwtPathRoots { get; } = new(StringComparer.Ordinal);
             public DateTime NextRefreshAtUtc { get; set; }
             public DateTime LastRefreshAtUtc { get; set; } = DateTime.MinValue;
             public SemaphoreSlim RefreshGate { get; } = new(1, 1);

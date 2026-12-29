@@ -26,6 +26,7 @@ namespace LiveRecorder.NET.Plugins.OneTime
     {
         public string Platform { get; set; } = "zaiko";
         public string? AccountLabel { get; set; }
+        public string? UserAgent { get; set; }
         public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
         public List<StoredCookieItem> Cookies { get; set; } = new();
     }
@@ -39,6 +40,8 @@ namespace LiveRecorder.NET.Plugins.OneTime
         private readonly IConfiguration _configuration;
         private readonly ILogger<ZaikoSessionManager> _logger;
         private readonly ConcurrentDictionary<string, CachedSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _selfWrittenStamps = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _lastExternalStamps = new(StringComparer.OrdinalIgnoreCase);
 
         public ZaikoSessionManager(IConfiguration configuration, ILogger<ZaikoSessionManager> logger)
         {
@@ -46,7 +49,7 @@ namespace LiveRecorder.NET.Plugins.OneTime
             _logger = logger;
         }
 
-        public (CookieContainer Container, string? JsonBackingPath, bool HasAnyCookie) GetSession(OneTimeTaskOptions task)
+        public (CookieContainer Container, string? JsonBackingPath, bool HasAnyCookie, string? UserAgent) GetSession(OneTimeTaskOptions task)
         {
             var source = ResolveSource(task);
             var cacheKey = $"{source.Kind}|{source.Key}";
@@ -54,11 +57,18 @@ namespace LiveRecorder.NET.Plugins.OneTime
             var currentStamp = GetSourceStamp(source);
             if (_sessions.TryGetValue(cacheKey, out var cached) && cached.SourceStamp == currentStamp)
             {
-                return (cached.Container, cached.JsonBackingPath, HasZaikoCookies(cached.Container));
+                return (cached.Container, cached.JsonBackingPath, HasZaikoCookies(cached.Container), cached.UserAgent);
             }
 
-            var container = new CookieContainer();
+            // 显式放大单域容量上限：.NET 默认 PerDomainCapacity=20，浏览器 Zaiko 登录态常含 25~40 条 Cookie，默认值会导致登录 Cookie 被静默顶掉！
+            var container = new CookieContainer
+            {
+                Capacity = 500,
+                PerDomainCapacity = 200,
+                MaxCookieSize = 16384
+            };
             string? jsonBackingPath = null;
+            string? userAgent = null;
 
             switch (source.Kind)
             {
@@ -70,7 +80,7 @@ namespace LiveRecorder.NET.Plugins.OneTime
                     break;
                 case CredentialKind.JsonSessionFile:
                     jsonBackingPath = source.FilePath!;
-                    LoadJsonSessionFile(container, jsonBackingPath);
+                    userAgent = LoadJsonSessionFile(container, jsonBackingPath);
                     break;
             }
 
@@ -78,11 +88,32 @@ namespace LiveRecorder.NET.Plugins.OneTime
             {
                 Container = container,
                 JsonBackingPath = jsonBackingPath,
+                UserAgent = userAgent,
                 SourceStamp = currentStamp
             };
             _sessions[cacheKey] = entry;
 
-            return (container, jsonBackingPath, HasZaikoCookies(container));
+            return (container, jsonBackingPath, HasZaikoCookies(container), userAgent);
+        }
+
+        public string GetCurrentCredentialStamp(OneTimeTaskOptions task)
+        {
+            var source = ResolveSource(task);
+            var rawStamp = GetSourceStamp(source);
+            var key = $"{source.Kind}|{source.Key}";
+
+            // 如果文件时间变化是程序自身 PersistUpdatedCookies 写入导致的，返回上一次外部指纹，避免自触发无限重试死循环！
+            if (source.Kind == CredentialKind.JsonSessionFile &&
+                !string.IsNullOrWhiteSpace(source.FilePath) &&
+                _selfWrittenStamps.TryGetValue(source.FilePath, out var selfStamp) &&
+                string.Equals(selfStamp, rawStamp, StringComparison.Ordinal))
+            {
+                return _lastExternalStamps.GetOrAdd(key, $"{key}|init");
+            }
+
+            var external = $"{key}|{rawStamp}";
+            _lastExternalStamps[key] = external;
+            return external;
         }
 
         public void PersistUpdatedCookies(CookieContainer container, string? jsonBackingPath)
@@ -94,42 +125,15 @@ namespace LiveRecorder.NET.Plugins.OneTime
 
             try
             {
-                var cookies = new List<StoredCookieItem>();
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var uri in new[] { new Uri("https://zaiko.io/"), new Uri("https://www.zaiko.io/") })
-                {
-                    foreach (Cookie c in container.GetCookies(uri))
-                    {
-                        var key = $"{c.Domain}|{c.Path}|{c.Name}";
-                        if (!seen.Add(key))
-                        {
-                            continue;
-                        }
-                        cookies.Add(new StoredCookieItem
-                        {
-                            Name = c.Name,
-                            Value = c.Value,
-                            Domain = string.IsNullOrWhiteSpace(c.Domain) ? ".zaiko.io" : c.Domain,
-                            Path = string.IsNullOrWhiteSpace(c.Path) ? "/" : c.Path,
-                            ExpiresUtc = c.Expires == DateTime.MinValue ? null : c.Expires.ToUniversalTime(),
-                            Secure = c.Secure,
-                            HttpOnly = c.HttpOnly
-                        });
-                    }
-                }
-
-                if (cookies.Count == 0)
-                {
-                    return;
-                }
-
-                string? existingAccountLabel = null;
+                // 先读取已有会话文件，合并保留其他子域的 Cookie，且仅当值确实发生变化时才写盘
+                StoredSessionFile? prev = null;
                 if (File.Exists(jsonBackingPath))
                 {
                     try
                     {
-                        var prev = JsonSerializer.Deserialize<StoredSessionFile>(File.ReadAllText(jsonBackingPath));
-                        existingAccountLabel = prev?.AccountLabel;
+                        prev = JsonSerializer.Deserialize<StoredSessionFile>(
+                            File.ReadAllText(jsonBackingPath),
+                            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                     }
                     catch
                     {
@@ -137,12 +141,54 @@ namespace LiveRecorder.NET.Plugins.OneTime
                     }
                 }
 
+                var merged = new Dictionary<string, StoredCookieItem>(StringComparer.OrdinalIgnoreCase);
+                if (prev?.Cookies != null)
+                {
+                    foreach (var oldCookie in prev.Cookies)
+                    {
+                        var key = $"{oldCookie.Domain}|{oldCookie.Path}|{oldCookie.Name}";
+                        merged[key] = oldCookie;
+                    }
+                }
+
+                var changed = false;
+                foreach (var uri in new[] { new Uri("https://zaiko.io/"), new Uri("https://www.zaiko.io/"), new Uri("https://live.zaiko.services/") })
+                {
+                    foreach (Cookie c in container.GetCookies(uri))
+                    {
+                        var domain = string.IsNullOrWhiteSpace(c.Domain) ? ".zaiko.io" : c.Domain;
+                        var path = string.IsNullOrWhiteSpace(c.Path) ? "/" : c.Path;
+                        var key = $"{domain}|{path}|{c.Name}";
+                        if (!merged.TryGetValue(key, out var existing) || !string.Equals(existing.Value, c.Value, StringComparison.Ordinal))
+                        {
+                            changed = true;
+                        }
+
+                        merged[key] = new StoredCookieItem
+                        {
+                            Name = c.Name,
+                            Value = c.Value,
+                            Domain = domain,
+                            Path = path,
+                            ExpiresUtc = c.Expires == DateTime.MinValue ? null : c.Expires.ToUniversalTime(),
+                            Secure = c.Secure,
+                            HttpOnly = c.HttpOnly
+                        };
+                    }
+                }
+
+                if (!changed || merged.Count == 0)
+                {
+                    return;
+                }
+
                 var session = new StoredSessionFile
                 {
                     Platform = "zaiko",
-                    AccountLabel = existingAccountLabel,
+                    AccountLabel = prev?.AccountLabel,
+                    UserAgent = prev?.UserAgent,
                     UpdatedAtUtc = DateTime.UtcNow,
-                    Cookies = cookies
+                    Cookies = merged.Values.ToList()
                 };
 
                 var dir = Path.GetDirectoryName(jsonBackingPath);
@@ -154,6 +200,10 @@ namespace LiveRecorder.NET.Plugins.OneTime
                 var tmp = jsonBackingPath + ".tmp";
                 File.WriteAllText(tmp, JsonSerializer.Serialize(session, new JsonSerializerOptions { WriteIndented = true }));
                 File.Move(tmp, jsonBackingPath, overwrite: true);
+
+                // 记录本次自身写入的文件指纹，防止外部监控误判为用户重新登录
+                var info = new FileInfo(jsonBackingPath);
+                _selfWrittenStamps[jsonBackingPath] = $"{info.LastWriteTimeUtc.Ticks}:{info.Length}";
             }
             catch (Exception ex)
             {
@@ -310,7 +360,8 @@ namespace LiveRecorder.NET.Plugins.OneTime
                 }
 
                 var domain = parts[0].Trim();
-                if (!domain.Contains("zaiko.io", StringComparison.OrdinalIgnoreCase))
+                if (!domain.Contains("zaiko.io", StringComparison.OrdinalIgnoreCase) &&
+                    !domain.Contains("zaiko.services", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -322,7 +373,8 @@ namespace LiveRecorder.NET.Plugins.OneTime
 
                 try
                 {
-                    var cookie = new Cookie(name, value, path, domain) { Secure = secure };
+                    var safeValue = SanitizeCookieValue(value);
+                    var cookie = new Cookie(name, safeValue, path, domain) { Secure = secure };
                     if (long.TryParse(parts[4].Trim(), out var unixSec) && unixSec > 0)
                     {
                         cookie.Expires = DateTimeOffset.FromUnixTimeSeconds(unixSec).UtcDateTime;
@@ -336,11 +388,11 @@ namespace LiveRecorder.NET.Plugins.OneTime
             }
         }
 
-        private void LoadJsonSessionFile(CookieContainer container, string filePath)
+        private string? LoadJsonSessionFile(CookieContainer container, string filePath)
         {
             if (!File.Exists(filePath))
             {
-                return;
+                return null;
             }
 
             try
@@ -353,7 +405,7 @@ namespace LiveRecorder.NET.Plugins.OneTime
 
                 if (session?.Cookies == null)
                 {
-                    return;
+                    return session?.UserAgent;
                 }
 
                 foreach (var item in session.Cookies)
@@ -367,7 +419,8 @@ namespace LiveRecorder.NET.Plugins.OneTime
                     {
                         var domain = string.IsNullOrWhiteSpace(item.Domain) ? ".zaiko.io" : item.Domain.Trim();
                         var path = string.IsNullOrWhiteSpace(item.Path) ? "/" : item.Path.Trim();
-                        var cookie = new Cookie(item.Name.Trim(), item.Value ?? string.Empty, path, domain)
+                        var safeValue = SanitizeCookieValue(item.Value ?? string.Empty);
+                        var cookie = new Cookie(item.Name.Trim(), safeValue, path, domain)
                         {
                             Secure = item.Secure,
                             HttpOnly = item.HttpOnly
@@ -383,11 +436,23 @@ namespace LiveRecorder.NET.Plugins.OneTime
                         _logger.LogDebug(ex, "跳过无法加载的 JSON Cookie: {Name}", item.Name);
                     }
                 }
+
+                return session.UserAgent;
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "读取 Zaiko 会话文件失败: {Path}", filePath);
+                return null;
             }
+        }
+
+        private static string SanitizeCookieValue(string value)
+        {
+            if (value.Contains(',') || value.Contains(';'))
+            {
+                return Uri.EscapeDataString(value);
+            }
+            return value;
         }
 
         private enum CredentialKind
@@ -403,6 +468,7 @@ namespace LiveRecorder.NET.Plugins.OneTime
         {
             public CookieContainer Container { get; init; } = new();
             public string? JsonBackingPath { get; init; }
+            public string? UserAgent { get; init; }
             public string SourceStamp { get; init; } = string.Empty;
         }
     }

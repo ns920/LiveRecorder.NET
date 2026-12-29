@@ -8,7 +8,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>LiveRecorder.Config</AssemblyName>
     <RootNamespace>LiveRecorder.Config</RootNamespace>
-    <Version>1.4.0</Version>
+    <Version>1.4.1</Version>
     <Product>LiveRecorder.NET</Product>
     <AssemblyTitle>LiveRecorder 配置管理器</AssemblyTitle>
     <Description>管理 LiveRecorder.NET 的 appsettings.json</Description>

@@ -66,7 +66,7 @@ public class OneTimeRecordingTests
     }
 
     [Fact]
-    public void TwitcastingPremier_ParsesUrlsAndOverridesCredentials()
+    public void TwitcastingPremier_ParsesUrlsOverridesReversedBase64AndMultiPartVod()
     {
         var (ch1, m1) = TwitcastingPremierProvider.ParseTargetUrl("https://twitcasting.tv/c:artist_01/movie/812345678");
         Assert.Equal("c:artist_01", ch1);
@@ -84,41 +84,109 @@ public class OneTimeRecordingTests
             })
             .Build();
 
-        var inherited = TwitcastingAuthHelper.ResolveCredentials(cfg);
-        Assert.Equal(("global_id", "global_ss"), inherited);
+        Assert.Equal(("global_id", "global_ss"), TwitcastingAuthHelper.ResolveCredentials(cfg));
+        Assert.Equal(("sub_id", "sub_ss"), TwitcastingAuthHelper.ResolveCredentials(cfg, "sub_id", "sub_ss"));
 
-        var overridden = TwitcastingAuthHelper.ResolveCredentials(cfg, "sub_id", "sub_ss");
-        Assert.Equal(("sub_id", "sub_ss"), overridden);
+        // Reversed Base64 multi-part data-movie-playlist (real TwitCasting format)
+        const string playlistJson = """{"2":[{"source":{"url":"https://dl1.twitcasting.tv/tc.vod.v2/v1/streams/812345678.0.2/hls/master.m3u8"}},{"source":{"url":"https://dl1.twitcasting.tv/tc.vod.v2/v1/streams/812345678.1.2/hls/master.m3u8"}}]}""";
+        var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(playlistJson));
+        var reversedB64 = new string(b64.Reverse().ToArray());
+        var htmlWithReversed = $"<video data-movie-playlist='{reversedB64}'></video>";
+
+        var urls = TwitcastingPremierProvider.ExtractVodPlaylistUrls(htmlWithReversed, "high");
+        Assert.Equal(2, urls.Count);
+        Assert.EndsWith("/812345678.0.2/hls/master.m3u8", urls[0]);
+        Assert.EndsWith("/812345678.1.2/hls/master.m3u8", urls[1]);
+
+        // data-movie-url single manifest format
+        var htmlWithDmu = """<div data-movie-url="https://dl2.twitcasting.tv/tc.vod.v2/v1/streams/999.0.2/hls/master.m3u8"></div>""";
+        var dmuUrls = TwitcastingPremierProvider.ExtractVodPlaylistUrls(htmlWithDmu, "high");
+        Assert.Single(dmuUrls);
+        Assert.Equal("https://dl2.twitcasting.tv/tc.vod.v2/v1/streams/999.0.2/hls/master.m3u8", dmuUrls[0]);
     }
 
     [Fact]
-    public void ZaikoMetadataExtractor_ParsesVueMetaAndJwtExpiration()
+    public void ZaikoMetadataExtractor_Parses2026InertiaThreeStepChainAndLegacyFallback()
     {
-        // Build a synthetic JWT with exp = 1900000000
-        var header = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"alg\":\"HS256\"}")).TrimEnd('=');
-        var payload = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"exp\":1900000000}")).TrimEnd('=');
-        var jwt = $"{header}.{payload}.sig";
+        // Step 0: e-ticket HTML -> stream URL
+        const string eticketHtml = """<eticket :streams='[{"url":"https://zaiko.io/event/387059/stream/216509/172102"}]'></eticket>""";
+        var resolvedStream = ZaikoMetadataExtractor.ExtractStreamUrlFromETicketHtml(
+            eticketHtml,
+            new Uri("https://zaiko.io/account/eticket/TZjMwMzQ2Y2EzMXwyMDIzMDYwNzEyMTMyNXw1MDViOWU2Mw=="));
+        Assert.Equal("https://zaiko.io/event/387059/stream/216509/172102", resolvedStream);
 
-        var html = $$"""
-            <html><head><title>Zaiko Test Concert</title></head>
-            <body>
-              <stream-page :stream-meta='{"status":"live","endpoint":"https://cdn.zaiko.io/hls/master.m3u8?token={{jwt}}"}'></stream-page>
+        // Step 1 (2026 Inertia.js format): <script data-page="app"> -> props.streamAccess.videoSource
+        const string streamPageHtml = """
+            <html><body>
+            <script type="application/json" data-page="app">
+            {"component":"Event/Stream","props":{"event":{"name":"Zaiko 2026 Live"},"stream":{"start":{"iso":"2026-12-30T18:00:00+09:00"}},"streamAccess":{"videoSource":"https://live.zaiko.services/player/172102"}}}
+            </script>
             </body></html>
             """;
+        var pageInfo = ZaikoMetadataExtractor.ExtractStreamPageInfo(
+            streamPageHtml,
+            new Uri("https://zaiko.io/event/387059/stream/216509/172102"));
+        Assert.Equal("387059", pageInfo.EventId);
+        Assert.Equal("172102", pageInfo.StreamId);
+        Assert.Equal("https://live.zaiko.services/player/172102", pageInfo.PlayerUrl);
+        Assert.Equal("Zaiko 2026 Live", pageInfo.Title);
 
-        var extracted = ZaikoMetadataExtractor.ExtractFromHtml(html, new Uri("https://zaiko.io/event/12345/stream/67890/abc"));
-        Assert.False(extracted.LooksUnauthorized);
-        Assert.Equal("67890", extracted.StreamId);
-        Assert.Equal("live", extracted.RawStatus);
-        Assert.NotNull(extracted.DirectM3u8Url);
+        // No-ticket redirect detection (/_buy/)
+        var buyRedirect = ZaikoMetadataExtractor.ExtractStreamPageInfo("<html></html>", new Uri("https://zaiko.io/event/387059/_buy/123"));
+        Assert.True(buyRedirect.LooksNoTicket);
 
-        var exp = ZaikoMetadataExtractor.TryExtractExpiration(extracted.DirectM3u8Url);
-        Assert.NotNull(exp);
-        Assert.Equal(1900000000L, exp!.Value.ToUnixTimeSeconds());
+        // 200 OK waiting page containing "チケットを購入" in header/nav with null videoSource MUST NOT false-positive as NoTicket!
+        const string preOpenHtml = """
+            <html><body>
+            <a href="/buy">チケットを購入</a>
+            <script type="application/json" data-page="app">
+            {"component":"Event/Stream","props":{"event":{"name":"Smoothie seeds vol.2"},"stream":{"start":{"iso":"2027-01-09T12:30:00+09:00"}},"streamAccess":{"videoSource":null}}}
+            </script>
+            </body></html>
+            """;
+        var preOpenInfo = ZaikoMetadataExtractor.ExtractStreamPageInfo(
+            preOpenHtml,
+            new Uri("https://zaiko.io/event/387059/stream/216509/172102"));
+        Assert.False(preOpenInfo.LooksNoTicket);
+        Assert.False(preOpenInfo.LooksUnauthorized);
+        Assert.True(preOpenInfo.HasPageProps);
+        Assert.Null(preOpenInfo.PlayerUrl);
+
+        // Step 2 (2026 player-data format): <script id="player-data"> -> event_info
+        const string playerHtml = """
+            <html><body>
+            <script id="player-data" type="application/json">
+            {"event_info":{"status":"vod","is_jwt_protected":true,"jwt_token_url":"https://live.zaiko.services/api/v1/jwt/172102","title":"Zaiko 2026 Concert"}}
+            </script>
+            </body></html>
+            """;
+        var playerInfo = ZaikoMetadataExtractor.ExtractPlayerInfo(playerHtml, new Uri("https://live.zaiko.services/player/172102"));
+        Assert.Equal("vod", playerInfo.Status);
+        Assert.True(playerInfo.IsJwtProtected);
+        Assert.Equal("https://live.zaiko.services/api/v1/jwt/172102", playerInfo.JwtTokenUrl);
+        Assert.Equal("Zaiko 2026 Concert", playerInfo.Title);
+
+        // Step 2 Legacy fallback: <player :initial_event_info="...">
+        const string legacyPlayerHtml = """<player :initial_event_info='{"status":"live","is_jwt_protected":false,"endpoint":"https://cdn.zaiko.io/live/master.m3u8"}'></player>""";
+        var legacyPlayerInfo = ZaikoMetadataExtractor.ExtractPlayerInfo(legacyPlayerHtml, new Uri("https://live.zaiko.services/player/99"));
+        Assert.Equal("live", legacyPlayerInfo.Status);
+        Assert.False(legacyPlayerInfo.IsJwtProtected);
+        Assert.Equal("https://cdn.zaiko.io/live/master.m3u8", legacyPlayerInfo.EndpointUrl);
+
+        // Step 3: jwt_token_url JSON response -> playback_url + path JWT root + exp
+        var header = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")).TrimEnd('=');
+        var payload = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"exp\":1900000000,\"ssn\":true}")).TrimEnd('=');
+        var jwt = $"{header}.{payload}.sig12345";
+        var jwtJson = $$"""{"playback_url":"https://d2y3mlel7uksux.cloudfront.net/DWmVVBJirwbv.{{jwt}}/event_abc/master.m3u8"}""";
+
+        var playback = ZaikoMetadataExtractor.ExtractPlaybackFromJwtApiJson(jwtJson);
+        Assert.NotNull(playback);
+        Assert.Equal($"https://d2y3mlel7uksux.cloudfront.net/DWmVVBJirwbv.{jwt}/", playback!.JwtPathRoot);
+        Assert.Equal(1900000000L, playback.ExpiresAt!.Value.ToUnixTimeSeconds());
     }
 
     [Fact]
-    public async Task NativeHlsRecorder_VodAes128AndLiveTokenRefresh_WorkEndToEnd()
+    public async Task NativeHlsRecorder_VodPathJwtHotSwap_Aes128_AndPrerollFilter_WorkEndToEnd()
     {
         var port = GetFreeTcpPort();
         var baseUrl = $"http://127.0.0.1:{port}/";
@@ -126,9 +194,13 @@ public class OneTimeRecordingTests
         var plain0 = Encoding.UTF8.GetBytes("SEGMENT-ZERO-PAYLOAD-1234567890");
         var plain1 = Encoding.UTF8.GetBytes("SEGMENT-ONE-PAYLOAD-ABCDEFGHIJ");
         var plain2 = Encoding.UTF8.GetBytes("SEGMENT-TWO-PAYLOAD-KLMNOPQRST");
+        var jwtHeader = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"alg\":\"HS256\"}")).TrimEnd('=');
+        var jwtPayload1 = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"exp\":1900000100}")).TrimEnd('=');
+        var jwtPayload2 = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"exp\":1900003600}")).TrimEnd('=');
+        var jwtRoot1 = $"{baseUrl}pref.{jwtHeader}.{jwtPayload1}.sig1/";
+        var jwtRoot2 = $"{baseUrl}pref.{jwtHeader}.{jwtPayload2}.sig2/";
 
-        var livePollCount = 0;
-        var refreshCalls = 0;
+        var jwtRefreshCalls = 0;
 
         using var listener = new HttpListener();
         listener.Prefixes.Add(baseUrl);
@@ -150,7 +222,6 @@ public class OneTimeRecordingTests
                 }
 
                 var path = ctx.Request.Url!.AbsolutePath;
-                var query = ctx.Request.Url.Query;
 
                 if (path == "/vod/key.bin")
                 {
@@ -166,6 +237,8 @@ public class OneTimeRecordingTests
                         #EXT-X-PLAYLIST-TYPE:VOD
                         #EXT-X-KEY:METHOD=AES-128,URI="key.bin"
                         #EXTINF:2.0,
+                        preroll-ad-0.ts
+                        #EXTINF:2.0,
                         seg0.ts
                         #EXTINF:2.0,
                         seg1.ts
@@ -175,53 +248,48 @@ public class OneTimeRecordingTests
                 }
                 else if (path == "/vod/seg0.ts")
                 {
-                    await WriteBytes(ctx.Response, 200, EncryptAes128(plain0, key, 0));
+                    await WriteBytes(ctx.Response, 200, EncryptAes128(plain0, key, 1));
                 }
                 else if (path == "/vod/seg1.ts")
                 {
-                    await WriteBytes(ctx.Response, 200, EncryptAes128(plain1, key, 1));
+                    await WriteBytes(ctx.Response, 200, EncryptAes128(plain1, key, 2));
                 }
-                else if (path == "/live/index.m3u8")
+                // Zaiko-style path-JWT VOD: sig1 rejects seg2 with 401; sig2 succeeds!
+                else if (path.EndsWith("/zaiko/master.m3u8"))
                 {
-                    var poll = Interlocked.Increment(ref livePollCount);
-                    // On 2nd poll, reject old token v1 with 403 to prove reactive refresh switches to v2!
-                    if (poll >= 2 && query.Contains("token=v1"))
-                    {
-                        await WriteText(ctx.Response, 403, "Token expired");
-                    }
-                    else if (poll == 1)
-                    {
-                        var m3u8 = """
-                            #EXTM3U
-                            #EXT-X-TARGETDURATION:1
-                            #EXT-X-MEDIA-SEQUENCE:10
-                            #EXTINF:1.0,
-                            seg10.ts
-                            """;
-                        await WriteText(ctx.Response, 200, m3u8);
-                    }
-                    else
-                    {
-                        var m3u8 = """
-                            #EXTM3U
-                            #EXT-X-TARGETDURATION:1
-                            #EXT-X-MEDIA-SEQUENCE:10
-                            #EXTINF:1.0,
-                            seg10.ts
-                            #EXTINF:1.0,
-                            seg11.ts
-                            #EXT-X-ENDLIST
-                            """;
-                        await WriteText(ctx.Response, 200, m3u8);
-                    }
+                    var m3u8 = """
+                        #EXTM3U
+                        #EXT-X-TARGETDURATION:2
+                        #EXT-X-MEDIA-SEQUENCE:0
+                        #EXT-X-PLAYLIST-TYPE:VOD
+                        #EXTINF:2.0,
+                        seg0.ts
+                        #EXTINF:2.0,
+                        seg1.ts
+                        #EXTINF:2.0,
+                        seg2.ts
+                        #EXT-X-ENDLIST
+                        """;
+                    await WriteText(ctx.Response, 200, m3u8);
                 }
-                else if (path == "/live/seg10.ts")
+                else if (path.EndsWith("/zaiko/seg0.ts"))
+                {
+                    await WriteBytes(ctx.Response, 200, plain0);
+                }
+                else if (path.EndsWith("/zaiko/seg1.ts"))
                 {
                     await WriteBytes(ctx.Response, 200, plain1);
                 }
-                else if (path == "/live/seg11.ts")
+                else if (path.EndsWith("/zaiko/seg2.ts"))
                 {
-                    await WriteBytes(ctx.Response, 200, plain2);
+                    if (path.Contains(".sig1/"))
+                    {
+                        await WriteText(ctx.Response, 401, "JWT expired");
+                    }
+                    else
+                    {
+                        await WriteBytes(ctx.Response, 200, plain2);
+                    }
                 }
                 else
                 {
@@ -236,15 +304,16 @@ public class OneTimeRecordingTests
             var cfg = new ConfigurationBuilder().Build();
             var recorder = new NativeHlsRecorderService(cfg, NullLogger<NativeHlsRecorderService>.Instance);
 
-            // 1. Test VOD + AES-128 decryption
+            // 1. VOD + AES-128 + preroll- ad segment filtering
             var vodDir = Path.Combine(tempDir, "vod");
             var vodResult = await recorder.RecordAsync(new HlsRecordingRequest
             {
                 TaskId = "vod-1",
-                TaskName = "VodTest",
+                TaskName = "VodAesPrerollTest",
                 PlaylistUrl = baseUrl + "vod/index.m3u8",
                 WorkDirectory = vodDir,
-                PartIndex = 1
+                PartIndex = 1,
+                ShouldSkipSegment = seg => seg.Uri.AbsoluteUri.Contains("preroll-", StringComparison.OrdinalIgnoreCase)
             }, CancellationToken.None);
 
             Assert.Equal(RecordingStopReason.CompletedNormally, vodResult.Reason);
@@ -252,33 +321,36 @@ public class OneTimeRecordingTests
             var vodContent = await File.ReadAllBytesAsync(vodResult.OutputPath);
             Assert.Equal(plain0.Concat(plain1).ToArray(), vodContent);
 
-            // 2. Test Live sliding window + 403 Token Refresh + #EXT-X-ENDLIST
-            var liveDir = Path.Combine(tempDir, "live");
-            var liveResult = await recorder.RecordAsync(new HlsRecordingRequest
+            // 2. Zaiko path-JWT VOD: seg2 hits 401 on sig1 -> hot-swaps path root to sig2 -> succeeds!
+            var zaikoDir = Path.Combine(tempDir, "zaiko_jwt");
+            var zaikoResult = await recorder.RecordAsync(new HlsRecordingRequest
             {
-                TaskId = "live-1",
-                TaskName = "LiveRefreshTest",
-                PlaylistUrl = baseUrl + "live/index.m3u8?token=v1",
-                WorkDirectory = liveDir,
+                TaskId = "zaiko-jwt-1",
+                TaskName = "ZaikoJwtHotSwapTest",
+                PlaylistUrl = jwtRoot1 + "zaiko/master.m3u8",
+                InitialJwtPathRoot = jwtRoot1,
+                WorkDirectory = zaikoDir,
                 PartIndex = 1,
                 TokenRefreshSeconds = 600,
                 RefreshStreamAsync = (_, _) =>
                 {
-                    Interlocked.Increment(ref refreshCalls);
+                    Interlocked.Increment(ref jwtRefreshCalls);
                     return Task.FromResult<OneTimeProbeResult?>(new OneTimeProbeResult
                     {
-                        State = OneTimeProbeState.Live,
+                        State = OneTimeProbeState.VodAvailable,
                         Protocol = StreamProtocol.Hls,
-                        StreamUrl = baseUrl + "live/index.m3u8?token=v2"
+                        StreamUrl = jwtRoot2 + "zaiko/master.m3u8",
+                        JwtPathRoot = jwtRoot2,
+                        TokenExpiresAt = DateTimeOffset.FromUnixTimeSeconds(1900003600)
                     });
                 }
             }, CancellationToken.None);
 
-            Assert.Equal(RecordingStopReason.CompletedNormally, liveResult.Reason);
-            Assert.True(refreshCalls >= 1);
-            Assert.Equal(2, liveResult.SegmentsDownloaded);
-            var liveContent = await File.ReadAllBytesAsync(liveResult.OutputPath);
-            Assert.Equal(plain1.Concat(plain2).ToArray(), liveContent);
+            Assert.Equal(RecordingStopReason.CompletedNormally, zaikoResult.Reason);
+            Assert.True(jwtRefreshCalls >= 1);
+            Assert.Equal(3, zaikoResult.SegmentsDownloaded);
+            var zaikoContent = await File.ReadAllBytesAsync(zaikoResult.OutputPath);
+            Assert.Equal(plain0.Concat(plain1).Concat(plain2).ToArray(), zaikoContent);
         }
         finally
         {
@@ -338,6 +410,78 @@ public class OneTimeRecordingTests
                 File.Delete(dbPath);
             }
         }
+    }
+
+    [Fact]
+    public void ZaikoSessionManager_SelfPersistDoesNotChangeExternalStamp()
+    {
+        var sessionPath = Path.Combine(Path.GetTempPath(), $"zaiko_sess_{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(sessionPath, """
+                {"platform":"zaiko","cookies":[{"name":"zaiko_session","value":"v1","domain":".zaiko.io","path":"/","secure":true}]}
+                """);
+
+            var cfg = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["accounts:zaiko_session_file"] = sessionPath })
+                .Build();
+            var mgr = new ZaikoSessionManager(cfg, NullLogger<ZaikoSessionManager>.Instance);
+            var task = new OneTimeTaskOptions { Id = "t1", Type = "zaiko", Url = "https://zaiko.io/event/1/stream/2/3" };
+
+            var stampBefore = mgr.GetCurrentCredentialStamp(task);
+            var (container, backing, hasCookie, _) = mgr.GetSession(task);
+            Assert.True(hasCookie);
+
+            // Simulate server Set-Cookie rotating zaiko_session -> PersistUpdatedCookies writes file
+            container.Add(new Cookie("zaiko_session", "v2_from_server", "/", ".zaiko.io") { Secure = true });
+            mgr.PersistUpdatedCookies(container, backing);
+
+            // External stamp must NOT change (no infinite retry loop!)
+            var stampAfterSelfWrite = mgr.GetCurrentCredentialStamp(task);
+            Assert.Equal(stampBefore, stampAfterSelfWrite);
+        }
+        finally
+        {
+            if (File.Exists(sessionPath)) File.Delete(sessionPath);
+        }
+    }
+
+    [Fact]
+    public void PlatformTimeParser_AndTwitcastingShopcart_HandleJstTimezoneAccurately()
+    {
+        // 1. Explicit +09:00 ISO -> exact UTC (12:30 JST == 03:30 UTC)
+        var jstIso = PlatformTimeParser.ParseWithDefaultJst("2027-01-09T12:30:00+09:00");
+        Assert.NotNull(jstIso);
+        Assert.Equal(new DateTimeOffset(2027, 1, 9, 3, 30, 0, TimeSpan.Zero), jstIso!.Value);
+
+        // 2. Naive Japanese string WITHOUT offset MUST be treated as JST (+09:00), NOT local machine timezone!
+        var naiveJp = PlatformTimeParser.ParseWithDefaultJst("2026年12月31日(木) 20:00");
+        Assert.NotNull(naiveJp);
+        Assert.Equal(new DateTimeOffset(2026, 12, 31, 11, 0, 0, TimeSpan.Zero), naiveJp!.Value);
+
+        // 3. Japanese "19時" without minutes -> 19:00 JST == 10:00 UTC
+        var jpHourOnly = PlatformTimeParser.ParseWithDefaultJst("2026年11月26日(木) 19時");
+        Assert.NotNull(jpHourOnly);
+        Assert.Equal(new DateTimeOffset(2026, 11, 26, 10, 0, 0, TimeSpan.Zero), jpHourOnly!.Value);
+
+        // 4. TwitCasting shopcart HTML with JSON-LD startDate
+        const string shopcartJsonLd = """
+            <html><head>
+            <script type="application/ld+json">{"@type":"Event","name":"Premier","startDate":"2026-12-31T20:00:00+09:00"}</script>
+            </head><body>視聴期限：2027年1月14日 23:59</body></html>
+            """;
+        var sc1 = TwitcastingPremierProvider.ExtractStartTimeFromHtml(shopcartJsonLd);
+        Assert.Equal(new DateTimeOffset(2026, 12, 31, 11, 0, 0, TimeSpan.Zero), sc1);
+
+        // 5. TwitCasting shopcart HTML with text label "配信日時" (and archive end date after it — must pick broadcast start, NOT archive deadline!)
+        const string shopcartText = """
+            <div>
+              <dt>配信日時</dt><dd>2027年1月9日(土) 18:30 START</dd>
+              <dt>視聴期限</dt><dd>2027年1月23日(土) 23:59</dd>
+            </div>
+            """;
+        var sc2 = TwitcastingPremierProvider.ExtractStartTimeFromHtml(shopcartText);
+        Assert.Equal(new DateTimeOffset(2027, 1, 9, 9, 30, 0, TimeSpan.Zero), sc2);
     }
 
     private static byte[] EncryptAes128(byte[] plain, byte[] key, long sequence)

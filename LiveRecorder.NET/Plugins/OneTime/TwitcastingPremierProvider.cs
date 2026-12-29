@@ -5,6 +5,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -18,14 +19,14 @@ namespace LiveRecorder.NET.Plugins.OneTime
 {
     /// <summary>
     /// TwitCasting Premier（プレミア配信）一次性录制提供者。
-    /// 支持复用全局 tc_id/tc_ss 或单次覆盖，兼容实时直播（优先 llfmp4 WS，回退 HLS）与限时回放（Archive/VOD HLS）。
+    /// 支持复用全局 tc_id/tc_ss 或单次覆盖，兼容实时直播（优先 llfmp4 WS，回退 tc-hls）与限时回放（支持反转 Base64 的 data-movie-playlist、data-movie-url、多段 VOD 合并与密码表单）。
     /// </summary>
     public class TwitcastingPremierProvider : IOneTimePlatformProvider
     {
         public string PlatformType => "twitcasting_premier";
 
         private static readonly Regex MovieUrlRegex = new(
-            @"^https?://(?:[^/]+\.)?twitcasting\.tv/(?<channel>[^/?#]+)/movie/(?<movieId>\d+)",
+            @"^https?://(?:[^/]+\.)?twitcasting\.tv/(?<channel>[^/?#]+)/(?:movie|twplayer)/(?<movieId>\d+)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex ShopcartUrlRegex = new(
@@ -36,6 +37,10 @@ namespace LiveRecorder.NET.Plugins.OneTime
             @"^https?://(?:[^/]+\.)?twitcasting\.tv/(?<channel>[^/?#]+)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex DataMovieUrlRegex = new(
+            @"data-movie-url\s*=\s*(?:""(?<url>[^""]+)""|'(?<url>[^']+)')",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static readonly Regex DataMoviePlaylistRegex = new(
             @"data-movie-playlist\s*=\s*(?:""(?<val>[^""]+)""|'(?<val>[^']+)')",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -44,13 +49,58 @@ namespace LiveRecorder.NET.Plugins.OneTime
             @"data-movie-id\s*=\s*[""'](?<id>\d+)[""']",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex PasswordFormRegex = new(
+            @"<form\s+[^>]*method\s*=\s*[""']POST[""'][^>]*>[\s\S]*?<input\s+[^>]*name\s*=\s*[""']password[""']",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex HiddenInputRegex = new(
+            @"<input\s+[^>]*type\s*=\s*[""']hidden[""'][^>]*>",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex InputNameRegex = new(
+            @"\bname\s*=\s*[""'](?<n>[^""']+)[""']",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex InputValueRegex = new(
+            @"\bvalue\s*=\s*[""'](?<v>[^""']*)[""']",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex ShowPageLiveBadgeRegex = new(
+            @"<span\s+class\s*=\s*[""']tw-movie-thumbnail2-badge[""']\s+data-status\s*=\s*[""']live[""']",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex ShowPageFirstMovieRegex = new(
+            @"<a\s+class\s*=\s*[""']tw-movie-thumbnail2[""']\s+href\s*=\s*[""']/[^/""]+/movie/(?<movieId>\d+)[""']",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static readonly Regex M3u8UrlRegex = new(
             @"https?:\\?/\\?/[^""'\s<>]+\.m3u8(?:[^""'\s<>]*)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex JsonLdScriptRegex = new(
+            @"<script\b[^>]*type\s*=\s*[""']application/ld\+json[""'][^>]*>(?<json>[\s\S]*?)</script>",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex StartDateJsonRegex = new(
+            @"""startDate""\s*:\s*""(?<val>[^""]+)""",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex BroadcastLabelBlockRegex = new(
+            @"(?:配信日時|開催日時|配信日程|配信開始|放送日時|Broadcast\s*Date|Start\s*Date)[\s\S]{0,240}",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex HtmlTimeDatetimeRegex = new(
+            @"<time\b[^>]*\bdatetime\s*=\s*[""'](?<dt>[^""']+)[""']",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex HtmlTagStripRegex = new(
+            @"<[^>]+>",
+            RegexOptions.Compiled);
+
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly IConfiguration _configuration;
         private readonly ILogger<TwitcastingPremierProvider> _logger;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset?> _shopcartStartTimeCache = new(StringComparer.OrdinalIgnoreCase);
 
         public TwitcastingPremierProvider(
             IHttpClientFactory httpClientFactory,
@@ -93,14 +143,11 @@ namespace LiveRecorder.NET.Plugins.OneTime
                 ? parsed.MovieId
                 : record.ResolvedMediaId;
 
-            var referer = !string.IsNullOrWhiteSpace(targetMovieId)
-                ? $"https://twitcasting.tv/{parsed.Channel}/movie/{targetMovieId}"
-                : $"https://twitcasting.tv/{parsed.Channel}";
-
+            // 注意：TwitCasting 要求 Origin: https://twitcasting.tv 与 Referer: https://twitcasting.tv/，否则部分 m3u8 会返回 502
             var baseHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["Origin"] = "https://twitcasting.tv",
-                ["Referer"] = referer,
+                ["Referer"] = "https://twitcasting.tv/",
                 ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             };
 
@@ -109,12 +156,22 @@ namespace LiveRecorder.NET.Plugins.OneTime
                 // 1. 先检查频道当前实时状态
                 var liveCheck = await CheckLiveWatchApiAsync(parsed.Channel, baseHeaders, cookieHeader, cancellationToken);
 
+                // 如果未指定 movieId 且前端 API 未返回明确离线，也尝试查 /show/ 页以兼容密码/限定/Premier 直播
+                if (!liveCheck.IsLive && string.IsNullOrWhiteSpace(targetMovieId) && !liveCheck.ConfirmedOffline)
+                {
+                    var showLiveId = await TryFindLiveMovieIdFromShowPageAsync(parsed.Channel, baseHeaders, cookieHeader, cancellationToken);
+                    if (!string.IsNullOrWhiteSpace(showLiveId))
+                    {
+                        liveCheck = new LiveWatchResult { IsLive = true };
+                        targetMovieId = showLiveId;
+                    }
+                }
+
                 if (liveCheck.IsLive)
                 {
                     var liveStream = await FetchStreamServerAsync(parsed.Channel, task, baseHeaders, cookieHeader, cancellationToken);
                     if (liveStream.Success)
                     {
-                        // 如果用户锁定了精确 movieId，必须核对当前正在播的是同一场次
                         var matchesTarget = string.IsNullOrWhiteSpace(targetMovieId) ||
                                             string.IsNullOrWhiteSpace(liveStream.MovieId) ||
                                             string.Equals(targetMovieId, liveStream.MovieId, StringComparison.Ordinal);
@@ -144,17 +201,26 @@ namespace LiveRecorder.NET.Plugins.OneTime
                     }
                 }
 
-                // 2. 若目标指定了 /movie/{movieId}（或此前已锁定 movieId），探测该场次页面（支持识别回放 VOD / 候场 / 权限错误）
+                // 2. 若目标指定了 /movie/{movieId}（或此前已锁定 movieId），探测该场次页面（支持识别实时直播、单/多段回放 VOD、密码表单、候场或无票）
                 if (!string.IsNullOrWhiteSpace(targetMovieId))
                 {
                     return await ProbeMoviePageAsync(parsed.Channel, targetMovieId, task, baseHeaders, cookieHeader, cancellationToken);
                 }
 
-                // 3. 尚未开播且为频道/购票页 URL，返回候场等待
+                // 3. 尚未开播且为购票页 (/shopcart/{id}) 时，自动抓一次购票页提取官方开演时间（JST -> UTC）用于静默休眠
+                DateTimeOffset? detectedStart = null;
+                if (ShopcartUrlRegex.IsMatch(task.Url))
+                {
+                    detectedStart = await GetOrFetchShopcartStartTimeAsync(task.Url, baseHeaders, cookieHeader, cancellationToken);
+                }
+
                 return new OneTimeProbeResult
                 {
                     State = OneTimeProbeState.Waiting,
-                    Message = $"TwitCasting 频道 {parsed.Channel} 当前未开播，等待开演"
+                    DetectedStartTime = detectedStart,
+                    Message = detectedStart.HasValue
+                        ? $"TwitCasting 频道 {parsed.Channel} 尚未开播（官方开演时间 {PlatformTimeParser.FormatJstAndLocal(detectedStart.Value)}）"
+                        : $"TwitCasting 频道 {parsed.Channel} 当前未开播，等待开演"
                 };
             }
             catch (OperationCanceledException)
@@ -172,20 +238,14 @@ namespace LiveRecorder.NET.Plugins.OneTime
             }
         }
 
-        public Task<OneTimeProbeResult?> RefreshStreamAsync(
+        public async Task<OneTimeProbeResult?> RefreshStreamAsync(
             OneTimeTaskOptions task,
             OneTimeTaskRecord record,
             bool force,
             CancellationToken cancellationToken)
         {
-            return ProbeAsync(task, record, cancellationToken).ContinueWith<OneTimeProbeResult?>(t =>
-            {
-                if (t.IsCompletedSuccessfully && !string.IsNullOrWhiteSpace(t.Result.StreamUrl))
-                {
-                    return t.Result;
-                }
-                return null;
-            }, cancellationToken);
+            var probe = await ProbeAsync(task, record, cancellationToken);
+            return !string.IsNullOrWhiteSpace(probe.StreamUrl) ? probe : null;
         }
 
         private async Task<LiveWatchResult> CheckLiveWatchApiAsync(
@@ -202,13 +262,51 @@ namespace LiveRecorder.NET.Plugins.OneTime
             using var resp = await client.SendAsync(req, cancellationToken);
             if (!resp.IsSuccessStatusCode)
             {
-                return new LiveWatchResult { IsLive = false };
+                return new LiveWatchResult { IsLive = false, ConfirmedOffline = false };
             }
 
             var body = await resp.Content.ReadAsStringAsync(cancellationToken);
             var json = JsonNode.Parse(body);
-            var isLive = json?["is_live"]?.GetValue<bool>() ?? false;
-            return new LiveWatchResult { IsLive = isLive };
+            var isLiveNode = json?["is_live"];
+            if (isLiveNode == null)
+            {
+                return new LiveWatchResult { IsLive = false, ConfirmedOffline = false };
+            }
+
+            var isLive = isLiveNode.GetValue<bool>();
+            return new LiveWatchResult { IsLive = isLive, ConfirmedOffline = !isLive };
+        }
+
+        private async Task<string?> TryFindLiveMovieIdFromShowPageAsync(
+            string channel,
+            Dictionary<string, string> headers,
+            string cookieHeader,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var showUrl = $"https://twitcasting.tv/{Uri.EscapeDataString(channel)}/show/";
+                using var req = CreateRequest(HttpMethod.Get, showUrl, headers, cookieHeader);
+                var client = _httpClientFactory.CreateClient();
+                using var resp = await client.SendAsync(req, cancellationToken);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return null;
+                }
+
+                var html = await resp.Content.ReadAsStringAsync(cancellationToken);
+                if (!ShowPageLiveBadgeRegex.IsMatch(html))
+                {
+                    return null;
+                }
+
+                var movieMatch = ShowPageFirstMovieRegex.Match(html);
+                return movieMatch.Success ? movieMatch.Groups["movieId"].Value : null;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private async Task<StreamServerResult> FetchStreamServerAsync(
@@ -250,7 +348,7 @@ namespace LiveRecorder.NET.Plugins.OneTime
             var isLive = resObj["movie"]?["live"]?.GetValue<bool>() ?? false;
             var qualityKeys = TwitcastingAuthHelper.GetQualityKeys(task.Quality);
 
-            // 1. 优先取 llfmp4 WebSocket 流（复用低延迟成熟链路）
+            // 1. 优先取 llfmp4 WebSocket 流（低延迟成熟链路）
             var llfmp4Streams = resObj["llfmp4"]?["streams"];
             var wsUrl = PickFirstUrl(llfmp4Streams, qualityKeys);
             if (!string.IsNullOrWhiteSpace(wsUrl))
@@ -274,7 +372,6 @@ namespace LiveRecorder.NET.Plugins.OneTime
             var hlsUrl = PickFirstUrl(hlsStreams, qualityKeys);
             if (string.IsNullOrWhiteSpace(hlsUrl))
             {
-                // 某些返回直接在 tc-hls.host + path 或 hls.host 中构造
                 var hlsHost = resObj["hls"]?["host"]?.GetValue<string>();
                 var hlsProto = resObj["hls"]?["proto"]?.GetValue<string>() ?? "https";
                 var hlsSource = resObj["hls"]?["source"]?.GetValue<bool>() ?? false;
@@ -301,7 +398,6 @@ namespace LiveRecorder.NET.Plugins.OneTime
                 };
             }
 
-            // 若接口显示 live=true 但未下发任何流地址，通常是未购票或登录态失效
             if (isLive)
             {
                 return new StreamServerResult
@@ -325,9 +421,9 @@ namespace LiveRecorder.NET.Plugins.OneTime
             CancellationToken cancellationToken)
         {
             var pageUrl = $"https://twitcasting.tv/{Uri.EscapeDataString(channel)}/movie/{movieId}";
-            using var req = CreateRequest(HttpMethod.Get, pageUrl, headers, cookieHeader);
-
             var client = _httpClientFactory.CreateClient();
+
+            using var req = CreateRequest(HttpMethod.Get, pageUrl, headers, cookieHeader);
             using var resp = await client.SendAsync(req, cancellationToken);
 
             if (resp.StatusCode == HttpStatusCode.NotFound)
@@ -351,24 +447,100 @@ namespace LiveRecorder.NET.Plugins.OneTime
             }
 
             var html = await resp.Content.ReadAsStringAsync(cancellationToken);
+            var finalUrl = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? pageUrl;
 
-            // 1. 尝试提取回放播放清单（data-movie-playlist）
-            var vodM3u8 = ExtractVodPlaylistUrl(html, task.Quality);
-            if (!string.IsNullOrWhiteSpace(vodM3u8))
+            // 密码保护表单提交（与 yt-dlp TwitCastingIE 一致）
+            if (!string.IsNullOrWhiteSpace(task.LivePassword) && PasswordFormRegex.IsMatch(html))
+            {
+                var formFields = ExtractHiddenInputs(html);
+                formFields["password"] = task.LivePassword;
+
+                using var postReq = CreateRequest(HttpMethod.Post, finalUrl, headers, cookieHeader);
+                postReq.Content = new FormUrlEncodedContent(formFields);
+                using var postResp = await client.SendAsync(postReq, cancellationToken);
+                if (postResp.IsSuccessStatusCode)
+                {
+                    html = await postResp.Content.ReadAsStringAsync(cancellationToken);
+                    var redirectedUrl = postResp.RequestMessage?.RequestUri?.AbsoluteUri ?? finalUrl;
+                    if (!string.Equals(redirectedUrl, finalUrl, StringComparison.OrdinalIgnoreCase) && PasswordFormRegex.IsMatch(html))
+                    {
+                        using var retryPost = CreateRequest(HttpMethod.Post, redirectedUrl, headers, cookieHeader);
+                        retryPost.Content = new FormUrlEncodedContent(formFields);
+                        using var retryResp = await client.SendAsync(retryPost, cancellationToken);
+                        if (retryResp.IsSuccessStatusCode)
+                        {
+                            html = await retryResp.Content.ReadAsStringAsync(cancellationToken);
+                        }
+                    }
+                }
+            }
+
+            if (PasswordFormRegex.IsMatch(html))
+            {
+                return new OneTimeProbeResult
+                {
+                    State = OneTimeProbeState.Unauthorized,
+                    ResolvedMediaId = movieId,
+                    Message = string.IsNullOrWhiteSpace(task.LivePassword)
+                        ? "该场次受密码（合言葉）保护，请在任务配置中填写 livePassword"
+                        : "提交的直播密码（合言葉）不正确"
+                };
+            }
+
+            // 1. 页面标记正在直播时，直接走 streamserver.php 获取实时流
+            var pageSaysLive =
+                html.Contains("data-is-onlive=\"true\"", StringComparison.OrdinalIgnoreCase) ||
+                html.Contains("data-live-type=\"live\"", StringComparison.OrdinalIgnoreCase) ||
+                html.Contains("data-status=\"online\"", StringComparison.OrdinalIgnoreCase);
+
+            if (pageSaysLive)
+            {
+                var liveStream = await FetchStreamServerAsync(channel, task, headers, cookieHeader, cancellationToken);
+                if (liveStream.Success)
+                {
+                    return new OneTimeProbeResult
+                    {
+                        State = OneTimeProbeState.Live,
+                        Protocol = liveStream.Protocol,
+                        StreamUrl = liveStream.StreamUrl,
+                        Headers = headers,
+                        CookieHeader = cookieHeader,
+                        ResolvedMediaId = liveStream.MovieId ?? movieId,
+                        Message = $"场次 {movieId} 正在直播中（协议: {liveStream.Protocol}）"
+                    };
+                }
+
+                if (liveStream.IsAuthDenied)
+                {
+                    return new OneTimeProbeResult
+                    {
+                        State = OneTimeProbeState.NoTicket,
+                        ResolvedMediaId = movieId,
+                        Message = liveStream.ErrorMessage ?? "场次正在直播但无权拉流，请检查 tc_id/tc_ss 与票权"
+                    };
+                }
+            }
+
+            // 2. 提取回放播放清单（支持 data-movie-url、明文 JSON 或反转 Base64 的 data-movie-playlist，以及多段 VOD 列表）
+            var vodUrls = ExtractVodPlaylistUrls(html, task.Quality);
+            if (vodUrls.Count > 0)
             {
                 return new OneTimeProbeResult
                 {
                     State = OneTimeProbeState.VodAvailable,
                     Protocol = StreamProtocol.Hls,
-                    StreamUrl = vodM3u8,
+                    StreamUrl = vodUrls[0],
+                    VodPlaylistUrls = vodUrls,
                     Headers = headers,
                     CookieHeader = cookieHeader,
                     ResolvedMediaId = movieId,
-                    Message = $"检测到 TwitCasting Premier 回放清单 (MovieId: {movieId})"
+                    Message = vodUrls.Count > 1
+                        ? $"检测到 TwitCasting Premier 多段回放（共 {vodUrls.Count} 段清单，MovieId: {movieId}）"
+                        : $"检测到 TwitCasting Premier 回放清单 (MovieId: {movieId})"
                 };
             }
 
-            // 2. 判断是否属于未登录或未购票拦截页
+            // 3. 判断未登录或未购票拦截
             var looksUnauthenticated =
                 html.Contains("loginwindow", StringComparison.OrdinalIgnoreCase) &&
                 !html.Contains("logout", StringComparison.OrdinalIgnoreCase) &&
@@ -392,17 +564,21 @@ namespace LiveRecorder.NET.Plugins.OneTime
                 };
             }
 
-            // 3. 若页面仍显示等待开演/处理中，保持 Waiting
+            // 4. 候场或服务端转码中
             if (html.Contains("配信予定", StringComparison.OrdinalIgnoreCase) ||
                 html.Contains("処理中", StringComparison.OrdinalIgnoreCase) ||
                 html.Contains("converting", StringComparison.OrdinalIgnoreCase) ||
                 DataMovieIdRegex.IsMatch(html))
             {
+                var detectedStart = ExtractStartTimeFromHtml(html);
                 return new OneTimeProbeResult
                 {
                     State = OneTimeProbeState.Waiting,
                     ResolvedMediaId = movieId,
-                    Message = $"场次 {movieId} 尚未开播或回放尚未就绪，继续等待"
+                    DetectedStartTime = detectedStart,
+                    Message = detectedStart.HasValue
+                        ? $"场次 {movieId} 尚未开播（官方开演时间 {PlatformTimeParser.FormatJstAndLocal(detectedStart.Value)}）"
+                        : $"场次 {movieId} 尚未开播或回放转码尚未就绪，继续等待"
                 };
             }
 
@@ -414,84 +590,239 @@ namespace LiveRecorder.NET.Plugins.OneTime
             };
         }
 
-        private static string? ExtractVodPlaylistUrl(string html, string quality)
+        /// <summary>
+        /// 按 yt-dlp 生产逻辑解析 TwitCasting 回放清单：
+        /// 1) 优先匹配 data-movie-url="..."
+        /// 2) 解析 data-movie-playlist='...'（先试明文 JSON，失败后执行反转字符串 + Base64 解码再 parse JSON），并完整提取该画质下的全部多段 URL 列表！
+        /// </summary>
+        public static List<string> ExtractVodPlaylistUrls(string html, string quality)
         {
-            var match = DataMoviePlaylistRegex.Match(html);
-            if (match.Success)
+            var results = new List<string>();
+
+            // 1. data-movie-url
+            var dmuMatch = DataMovieUrlRegex.Match(html);
+            if (dmuMatch.Success)
             {
-                var decoded = WebUtility.HtmlDecode(match.Groups["val"].Value);
-                try
+                var dmu = WebUtility.HtmlDecode(dmuMatch.Groups["url"].Value).Trim();
+                if (!string.IsNullOrWhiteSpace(dmu) && dmu.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                 {
-                    var node = JsonNode.Parse(decoded);
-                    if (node is JsonObject obj)
-                    {
-                        // TwitCasting data-movie-playlist 通常按质量分组键（如 "2", "1", "0" 或 "high", "base"）存放数组，每项含 source.url
-                        var candidates = new List<(int Priority, string Url)>();
-                        foreach (var kv in obj)
-                        {
-                            var priority = int.TryParse(kv.Key, out var n) ? n : kv.Key.ToLowerInvariant() switch
-                            {
-                                "main" or "high" or "source" => 10,
-                                "medium" => 5,
-                                _ => 1
-                            };
-
-                            if (kv.Value is JsonArray arr)
-                            {
-                                foreach (var item in arr)
-                                {
-                                    var url = item?["source"]?["url"]?.GetValue<string>()
-                                              ?? item?["url"]?.GetValue<string>();
-                                    if (!string.IsNullOrWhiteSpace(url))
-                                    {
-                                        candidates.Add((priority, url));
-                                    }
-                                }
-                            }
-                            else if (kv.Value is JsonObject single)
-                            {
-                                var url = single["source"]?["url"]?.GetValue<string>()
-                                          ?? single["url"]?["url"]?.GetValue<string>()
-                                          ?? single["url"]?.GetValue<string>();
-                                if (!string.IsNullOrWhiteSpace(url))
-                                {
-                                    candidates.Add((priority, url));
-                                }
-                            }
-                        }
-
-                        if (candidates.Count > 0)
-                        {
-                            candidates.Sort((a, b) => b.Priority.CompareTo(a.Priority));
-                            var q = quality?.Trim().ToLowerInvariant() ?? "high";
-                            return q switch
-                            {
-                                "low" => candidates[^1].Url,
-                                "medium" => candidates[candidates.Count / 2].Url,
-                                _ => candidates[0].Url
-                            };
-                        }
-                    }
-                }
-                catch
-                {
-                    // 交由下方正则兜底提取
+                    results.Add(dmu);
+                    return results;
                 }
             }
 
-            // 兜底：直接从页面脚本/属性中匹配 m3u8 地址
+            // 2. data-movie-playlist（明文 JSON 或 反转 Base64）
+            var dmpMatch = DataMoviePlaylistRegex.Match(html);
+            if (dmpMatch.Success)
+            {
+                var rawAttr = WebUtility.HtmlDecode(dmpMatch.Groups["val"].Value).Trim();
+                var parsedObj = TryParseDataMoviePlaylist(rawAttr);
+                if (parsedObj != null)
+                {
+                    var groupLists = new List<(int Priority, List<string> Urls)>();
+                    foreach (var kv in parsedObj)
+                    {
+                        var priority = int.TryParse(kv.Key, out var n) ? n : kv.Key.ToLowerInvariant() switch
+                        {
+                            "main" or "high" or "source" => 10,
+                            "medium" => 5,
+                            _ => 1
+                        };
+
+                        var urls = new List<string>();
+                        if (kv.Value is JsonArray arr)
+                        {
+                            foreach (var item in arr)
+                            {
+                                var url = item?["source"]?["url"]?.GetValue<string>()
+                                          ?? item?["url"]?.GetValue<string>();
+                                if (!string.IsNullOrWhiteSpace(url))
+                                {
+                                    urls.Add(url.Trim());
+                                }
+                            }
+                        }
+                        else if (kv.Value is JsonObject single)
+                        {
+                            var url = single["source"]?["url"]?.GetValue<string>()
+                                      ?? single["url"]?["url"]?.GetValue<string>()
+                                      ?? single["url"]?.GetValue<string>();
+                            if (!string.IsNullOrWhiteSpace(url))
+                            {
+                                urls.Add(url.Trim());
+                            }
+                        }
+
+                        if (urls.Count > 0)
+                        {
+                            groupLists.Add((priority, urls));
+                        }
+                    }
+
+                    if (groupLists.Count > 0)
+                    {
+                        groupLists.Sort((a, b) => b.Priority.CompareTo(a.Priority));
+                        var q = quality?.Trim().ToLowerInvariant() ?? "high";
+                        var chosen = q switch
+                        {
+                            "low" => groupLists[^1].Urls,
+                            "medium" => groupLists[groupLists.Count / 2].Urls,
+                            _ => groupLists[0].Urls
+                        };
+                        return chosen;
+                    }
+                }
+            }
+
+            // 3. 兜底匹配页面内嵌 m3u8 地址
             foreach (Match m in M3u8UrlRegex.Matches(html))
             {
-                var candidate = m.Value.Replace("\\/", "/");
-                if (candidate.Contains("twitcasting.tv", StringComparison.OrdinalIgnoreCase) ||
-                    candidate.Contains("moi.st", StringComparison.OrdinalIgnoreCase) ||
-                    candidate.Contains("master.m3u8", StringComparison.OrdinalIgnoreCase))
+                var candidate = WebUtility.HtmlDecode(m.Value.Replace("\\/", "/")).Trim();
+                if ((candidate.Contains("twitcasting.tv", StringComparison.OrdinalIgnoreCase) ||
+                     candidate.Contains("moi.st", StringComparison.OrdinalIgnoreCase) ||
+                     candidate.Contains("master.m3u8", StringComparison.OrdinalIgnoreCase)) &&
+                    !results.Contains(candidate, StringComparer.Ordinal))
                 {
-                    return WebUtility.HtmlDecode(candidate);
+                    results.Add(candidate);
+                }
+            }
+
+            return results;
+        }
+
+        public static JsonObject? TryParseDataMoviePlaylist(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            // Attempt 1: direct JSON
+            try
+            {
+                if (JsonNode.Parse(raw) is JsonObject directObj)
+                {
+                    return directObj;
+                }
+            }
+            catch
+            {
+                // fall through to reversed base64
+            }
+
+            // Attempt 2: reversed base64 (exact yt-dlp _parse_data_movie_playlist logic)
+            try
+            {
+                var chars = raw.ToCharArray();
+                Array.Reverse(chars);
+                var reversed = new string(chars);
+                var bytes = Convert.FromBase64String(reversed);
+                var json = Encoding.UTF8.GetString(bytes);
+                return JsonNode.Parse(json) as JsonObject;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private async Task<DateTimeOffset?> GetOrFetchShopcartStartTimeAsync(
+            string shopcartUrl,
+            Dictionary<string, string> headers,
+            string cookieHeader,
+            CancellationToken cancellationToken)
+        {
+            if (_shopcartStartTimeCache.TryGetValue(shopcartUrl, out var cached))
+            {
+                return cached;
+            }
+
+            try
+            {
+                using var req = CreateRequest(HttpMethod.Get, shopcartUrl, headers, cookieHeader);
+                var client = _httpClientFactory.CreateClient();
+                using var resp = await client.SendAsync(req, cancellationToken);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return null;
+                }
+
+                var html = await resp.Content.ReadAsStringAsync(cancellationToken);
+                var parsed = ExtractStartTimeFromHtml(html);
+                _shopcartStartTimeCache[shopcartUrl] = parsed;
+                return parsed;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "读取 TwitCasting shopcart 开演时间失败: {Url}", shopcartUrl);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 从 TwitCasting Premier 购票页 (/shopcart/...) 或预约场次页提取官方开演时间，
+        /// 裸时间强制按日本标准时间 JST (UTC+09:00) 解析并归一化为 UTC。
+        /// </summary>
+        public static DateTimeOffset? ExtractStartTimeFromHtml(string html)
+        {
+            if (string.IsNullOrWhiteSpace(html))
+            {
+                return null;
+            }
+
+            // 1. 优先从 JSON-LD (application/ld+json) 提取标准 startDate
+            foreach (Match scriptMatch in JsonLdScriptRegex.Matches(html))
+            {
+                var startMatch = StartDateJsonRegex.Match(scriptMatch.Groups["json"].Value);
+                if (startMatch.Success)
+                {
+                    var dt = PlatformTimeParser.ParseWithDefaultJst(startMatch.Groups["val"].Value);
+                    if (dt.HasValue)
+                    {
+                        return dt;
+                    }
+                }
+            }
+
+            // 2. 在“配信日時 / 開催日時 / 配信開始”附近优先查找 <time datetime="..."> 或日语/斜杠时间文本（避免误抓回放截止时间）
+            foreach (Match blockMatch in BroadcastLabelBlockRegex.Matches(html))
+            {
+                var block = blockMatch.Value;
+                var timeTag = HtmlTimeDatetimeRegex.Match(block);
+                if (timeTag.Success)
+                {
+                    var dt = PlatformTimeParser.ParseWithDefaultJst(timeTag.Groups["dt"].Value);
+                    if (dt.HasValue)
+                    {
+                        return dt;
+                    }
+                }
+
+                var plain = WebUtility.HtmlDecode(HtmlTagStripRegex.Replace(block, " "));
+                var parsed = PlatformTimeParser.ParseWithDefaultJst(plain);
+                if (parsed.HasValue)
+                {
+                    return parsed;
                 }
             }
 
             return null;
+        }
+
+        private static Dictionary<string, string> ExtractHiddenInputs(string html)
+        {
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match m in HiddenInputRegex.Matches(html))
+            {
+                var nameMatch = InputNameRegex.Match(m.Value);
+                if (!nameMatch.Success)
+                {
+                    continue;
+                }
+                var valMatch = InputValueRegex.Match(m.Value);
+                dict[nameMatch.Groups["n"].Value] = valMatch.Success ? WebUtility.HtmlDecode(valMatch.Groups["v"].Value) : string.Empty;
+            }
+            return dict;
         }
 
         private static string? PickFirstUrl(JsonNode? streamsNode, List<string> qualityKeys)
@@ -560,7 +891,6 @@ namespace LiveRecorder.NET.Plugins.OneTime
                 }
                 else
                 {
-                    // 允许直接填频道 ID（如 c:example）
                     return (url, null);
                 }
             }
@@ -593,6 +923,7 @@ namespace LiveRecorder.NET.Plugins.OneTime
         private sealed class LiveWatchResult
         {
             public bool IsLive { get; init; }
+            public bool ConfirmedOffline { get; init; }
         }
 
         private sealed class StreamServerResult

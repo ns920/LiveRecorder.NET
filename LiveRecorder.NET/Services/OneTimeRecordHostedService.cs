@@ -30,6 +30,7 @@ namespace LiveRecorder.NET.Services
         private readonly NativeWsRecorder _wsRecorder;
         private readonly PostProcessService _postProcessService;
         private readonly DiscordService _discordService;
+        private readonly Plugins.OneTime.ZaikoSessionManager _zaikoSessionManager;
         private readonly ConcurrentDictionary<string, ActiveTaskWorker> _workers = new(StringComparer.OrdinalIgnoreCase);
 
         public OneTimeRecordHostedService(
@@ -40,7 +41,8 @@ namespace LiveRecorder.NET.Services
             NativeHlsRecorderService hlsRecorder,
             NativeWsRecorder wsRecorder,
             PostProcessService postProcessService,
-            DiscordService discordService)
+            DiscordService discordService,
+            Plugins.OneTime.ZaikoSessionManager zaikoSessionManager)
         {
             _logger = logger;
             _configuration = configuration;
@@ -50,6 +52,7 @@ namespace LiveRecorder.NET.Services
             _wsRecorder = wsRecorder;
             _postProcessService = postProcessService;
             _discordService = discordService;
+            _zaikoSessionManager = zaikoSessionManager;
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -141,19 +144,20 @@ namespace LiveRecorder.NET.Services
 
                 if (_workers.TryGetValue(taskId, out var existing))
                 {
-                    var oldFp = existing.Options.ComputeAuthFingerprint();
-                    var newFp = options.ComputeAuthFingerprint();
+                    var oldFp = existing.LastAuthFingerprint;
+                    var newFp = ComputeEffectiveAuthFingerprint(options);
                     existing.Options = options;
                     if (!string.Equals(oldFp, newFp, StringComparison.Ordinal))
                     {
+                        existing.LastAuthFingerprint = newFp;
                         existing.SignalAuthChanged();
-                        _logger.LogInformation("检测到一次性任务 {Name} 的链接或鉴权参数已更新，将触发重新预检", options.Name);
+                        _logger.LogInformation("检测到一次性任务 {Name} 的链接或全局/单次鉴权凭据已更新，将自动触发重新预检", options.Name);
                     }
                     continue;
                 }
 
                 var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                var worker = new ActiveTaskWorker(options, linkedCts);
+                var worker = new ActiveTaskWorker(options, linkedCts, ComputeEffectiveAuthFingerprint(options));
                 if (_workers.TryAdd(taskId, worker))
                 {
                     worker.LoopTask = Task.Run(() => RunTaskLifecycleAsync(worker), linkedCts.Token);
@@ -171,6 +175,8 @@ namespace LiveRecorder.NET.Services
             var task = worker.Options;
             var provider = _providers[task.Type];
             var preStartSecondCheckDone = false;
+            DateTimeOffset? detectedStartTime = null;
+            var sleepNoticeLogged = false;
 
             try
             {
@@ -240,6 +246,10 @@ namespace LiveRecorder.NET.Services
 
                         var probe = await provider.ProbeAsync(task, record, ct);
                         record.LastAuthCheckAt = DateTime.UtcNow;
+                        if (probe.DetectedStartTime.HasValue)
+                        {
+                            detectedStartTime = probe.DetectedStartTime;
+                        }
                         if (!string.IsNullOrWhiteSpace(probe.ResolvedMediaId))
                         {
                             record.ResolvedMediaId = probe.ResolvedMediaId;
@@ -249,15 +259,27 @@ namespace LiveRecorder.NET.Services
                         continue;
                     }
 
-                    // Waiting 状态：尊重预约时间窗口
+                    // Waiting 状态：优先使用手动预约时间，否则使用平台页面自动识别到的官方开演时间，开演前静默休眠不反复请求！
                     if (record.Status == OneTimeTaskStatus.Waiting)
                     {
-                        if (task.ScheduledStartTime.HasValue)
+                        var effectiveStart = task.ScheduledStartTime ?? detectedStartTime;
+                        if (effectiveStart.HasValue)
                         {
-                            var windowOpenUtc = task.ScheduledStartTime.Value.UtcDateTime.AddMinutes(-task.EarlyCheckMinutes);
+                            var windowOpenUtc = effectiveStart.Value.UtcDateTime.AddMinutes(-task.EarlyCheckMinutes);
                             var nowUtc = DateTime.UtcNow;
                             if (nowUtc < windowOpenUtc)
                             {
+                                if (!sleepNoticeLogged)
+                                {
+                                    sleepNoticeLogged = true;
+                                    _logger.LogInformation(
+                                        "[{Name}] 距离开演时间 {Start} 尚早，已进入静默休眠，将于本机 {Wake:yyyy-MM-dd HH:mm}（开演前 {Min} 分钟）自动唤醒检测",
+                                        task.Name,
+                                        Plugins.OneTime.PlatformTimeParser.FormatJstAndLocal(effectiveStart.Value),
+                                        windowOpenUtc.ToLocalTime(),
+                                        task.EarlyCheckMinutes);
+                                }
+
                                 var remaining = windowOpenUtc - nowUtc;
                                 var sleep = remaining > TimeSpan.FromSeconds(30) ? TimeSpan.FromSeconds(30) : remaining;
                                 await Task.Delay(sleep, ct);
@@ -274,6 +296,10 @@ namespace LiveRecorder.NET.Services
 
                         var probe = await provider.ProbeAsync(task, record, ct);
                         record.LastAuthCheckAt = DateTime.UtcNow;
+                        if (probe.DetectedStartTime.HasValue)
+                        {
+                            detectedStartTime = probe.DetectedStartTime;
+                        }
                         if (!string.IsNullOrWhiteSpace(probe.ResolvedMediaId) && string.IsNullOrWhiteSpace(record.ResolvedMediaId))
                         {
                             record.ResolvedMediaId = probe.ResolvedMediaId;
@@ -283,7 +309,11 @@ namespace LiveRecorder.NET.Services
 
                         if (record.Status == OneTimeTaskStatus.Waiting)
                         {
-                            var intervalMs = Math.Clamp(_configuration.GetValue<int>("interval", 10000), 5000, 60000);
+                            // 若在预约窗口内按配置间隔高频检测；若完全未知开演时间则至少 30 秒间隔避免触发风控
+                            var configuredMs = _configuration.GetValue<int>("interval", 10000);
+                            var intervalMs = effectiveStart.HasValue
+                                ? Math.Clamp(configuredMs, 5000, 60000)
+                                : Math.Clamp(Math.Max(configuredMs, 30000), 30000, 120000);
                             await Task.Delay(intervalMs, ct);
                         }
                         continue;
@@ -314,11 +344,16 @@ namespace LiveRecorder.NET.Services
             {
                 case OneTimeProbeState.Unauthorized:
                 case OneTimeProbeState.NoTicket:
+                    var newDiag = probe.Message ?? (probe.State == OneTimeProbeState.Unauthorized ? "账号未登录或 Cookie 已过期" : "当前账号无本场次票务权限");
+                    var shouldNotify = record.Status != OneTimeTaskStatus.AuthFailed || !string.Equals(record.DiagnosticMessage, newDiag, StringComparison.Ordinal);
                     record.Status = OneTimeTaskStatus.AuthFailed;
-                    record.DiagnosticMessage = probe.Message ?? (probe.State == OneTimeProbeState.Unauthorized ? "账号未登录或 Cookie 已过期" : "当前账号无本场次票务权限");
+                    record.DiagnosticMessage = newDiag;
                     await _taskStore.SaveAsync(record, ct);
                     _logger.LogError("[{Name}] 鉴权预检失败: {Msg}", task.Name, record.DiagnosticMessage);
-                    await TryNotifyAsync(task, $"⚠️ [{task.Name}] 鉴权失败：{record.DiagnosticMessage}，请尽快检查或重新登录！", ct);
+                    if (shouldNotify)
+                    {
+                        await TryNotifyAsync(task, $"⚠️ [{task.Name}] 鉴权失败：{record.DiagnosticMessage}，请尽快检查或重新登录！", ct);
+                    }
                     break;
 
                 case OneTimeProbeState.DrmProtected:
@@ -447,6 +482,8 @@ namespace LiveRecorder.NET.Services
                         PartIndex = partIndex,
                         TokenRefreshSeconds = task.TokenRefreshSeconds,
                         InitialTokenExpiresAt = currentProbe.TokenExpiresAt,
+                        InitialJwtPathRoot = currentProbe.JwtPathRoot,
+                        ShouldSkipSegment = BuildSegmentFilter(task.Type),
                         RefreshStreamAsync = (force, token) => provider.RefreshStreamAsync(task, record, force, token)
                     }, ct);
                 }
@@ -578,89 +615,122 @@ namespace LiveRecorder.NET.Services
             OneTimeProbeResult probe,
             CancellationToken ct)
         {
+            var vodUrls = probe.VodPlaylistUrls.Count > 0
+                ? probe.VodPlaylistUrls
+                : (!string.IsNullOrWhiteSpace(probe.StreamUrl) ? new List<string> { probe.StreamUrl } : new List<string>());
+
+            if (vodUrls.Count == 0)
+            {
+                record.Status = OneTimeTaskStatus.Failed;
+                record.DiagnosticMessage = "未找到可用的回放播放清单";
+                await _taskStore.SaveAsync(record, ct);
+                return;
+            }
+
             record.Status = OneTimeTaskStatus.RecordingVod;
             record.StartedAt ??= DateTime.UtcNow;
             record.RecordedMode = "Vod";
-            record.DiagnosticMessage = "正在原生并发下载回放分片";
+            record.DiagnosticMessage = vodUrls.Count > 1
+                ? $"正在原生并发下载多段回放（共 {vodUrls.Count} 段，完成后合并为唯一 MP4）"
+                : "正在原生并发下载回放分片";
             if (!string.IsNullOrWhiteSpace(probe.ResolvedMediaId))
             {
                 record.ResolvedMediaId = probe.ResolvedMediaId;
             }
             await _taskStore.SaveAsync(record, ct);
 
-            await TryNotifyAsync(task, $"📼 [{task.Name}] 检测到回放可用，开始一次性下载回放！", ct);
+            await TryNotifyAsync(
+                task,
+                vodUrls.Count > 1
+                    ? $"📼 [{task.Name}] 检测到回放可用（共 {vodUrls.Count} 段），开始一次性下载并合并！"
+                    : $"📼 [{task.Name}] 检测到回放可用，开始一次性下载回放！",
+                ct);
 
             var taskDir = GetTaskOutputDirectory(task, record);
             var workDir = Path.Combine(taskDir, "_work");
             Directory.CreateDirectory(workDir);
 
             var cookieContainer = (provider as IHasCookieContainer)?.GetCookieContainer(task);
-            var result = await _hlsRecorder.RecordAsync(new HlsRecordingRequest
-            {
-                TaskId = task.Id,
-                TaskName = task.Name,
-                Quality = task.Quality,
-                PlaylistUrl = probe.StreamUrl ?? string.Empty,
-                AudioPlaylistUrl = probe.AudioStreamUrl,
-                Headers = probe.Headers,
-                CookieHeader = probe.CookieHeader,
-                CookieContainer = cookieContainer,
-                WorkDirectory = workDir,
-                PartIndex = 1,
-                TokenRefreshSeconds = task.TokenRefreshSeconds,
-                InitialTokenExpiresAt = probe.TokenExpiresAt,
-                RefreshStreamAsync = (force, token) => provider.RefreshStreamAsync(task, record, force, token)
-            }, ct);
+            var parts = new List<RecordedPartInfo>();
 
-            if (result.Reason == RecordingStopReason.Cancelled)
+            for (var i = 0; i < vodUrls.Count; i++)
             {
-                return;
-            }
-
-            if (result.Reason == RecordingStopReason.CompletedNormally && result.BytesWritten > 0)
-            {
-                var parts = new List<RecordedPartInfo>
+                var partIndex = i + 1;
+                if (vodUrls.Count > 1)
                 {
-                    new()
-                    {
-                        VideoPath = result.OutputPath,
-                        AudioPath = result.AudioOutputPath,
-                        BytesWritten = result.BytesWritten,
-                        DurationSeconds = result.Duration.TotalSeconds,
-                        RecordedAtUtc = DateTime.UtcNow
-                    }
-                };
-                record.SetParts(parts);
-                record.Status = OneTimeTaskStatus.PostProcessing;
-                record.DiagnosticMessage = "回放下载完成，正在封装为 MP4";
-                await _taskStore.SaveAsync(record, ct);
-                await FinalizeTaskAsync(task, record, ct);
-                return;
+                    record.DiagnosticMessage = $"正在下载回放第 {partIndex}/{vodUrls.Count} 段";
+                    await _taskStore.SaveAsync(record, ct);
+                }
+
+                var result = await _hlsRecorder.RecordAsync(new HlsRecordingRequest
+                {
+                    TaskId = task.Id,
+                    TaskName = vodUrls.Count > 1 ? $"{task.Name} [Part {partIndex}/{vodUrls.Count}]" : task.Name,
+                    Quality = task.Quality,
+                    PlaylistUrl = vodUrls[i],
+                    AudioPlaylistUrl = i == 0 ? probe.AudioStreamUrl : null,
+                    Headers = probe.Headers,
+                    CookieHeader = probe.CookieHeader,
+                    CookieContainer = cookieContainer,
+                    WorkDirectory = workDir,
+                    PartIndex = partIndex,
+                    TokenRefreshSeconds = task.TokenRefreshSeconds,
+                    InitialTokenExpiresAt = probe.TokenExpiresAt,
+                    InitialJwtPathRoot = probe.JwtPathRoot,
+                    ShouldSkipSegment = BuildSegmentFilter(task.Type),
+                    RefreshStreamAsync = (force, token) => provider.RefreshStreamAsync(task, record, force, token)
+                }, ct);
+
+                if (result.Reason == RecordingStopReason.Cancelled)
+                {
+                    return;
+                }
+
+                if (result.Reason == RecordingStopReason.AuthOrTokenExpired)
+                {
+                    record.Status = OneTimeTaskStatus.AuthFailed;
+                    record.DiagnosticMessage = result.DiagnosticMessage ?? "回放下载鉴权失败";
+                    await _taskStore.SaveAsync(record, ct);
+                    await TryNotifyAsync(task, $"⚠️ [{task.Name}] 回放下载鉴权失败：{record.DiagnosticMessage}", ct);
+                    return;
+                }
+
+                if (result.Reason == RecordingStopReason.DrmProtected)
+                {
+                    record.Status = OneTimeTaskStatus.Failed;
+                    record.DiagnosticMessage = result.DiagnosticMessage ?? "回放受 DRM 保护";
+                    await _taskStore.SaveAsync(record, ct);
+                    await TryNotifyAsync(task, $"❌ [{task.Name}] 无法下载回放：{record.DiagnosticMessage}", ct);
+                    return;
+                }
+
+                if (result.Reason != RecordingStopReason.CompletedNormally || result.BytesWritten <= 0)
+                {
+                    // 网络中断留在 Waiting 态等待下一轮自动断点续传（vod_chunks 已保留已完成分片）
+                    record.Status = OneTimeTaskStatus.Waiting;
+                    record.DiagnosticMessage = $"回放第 {partIndex}/{vodUrls.Count} 段中途中断，将自动断点续传: {result.DiagnosticMessage}";
+                    await _taskStore.SaveAsync(record, ct);
+                    _logger.LogWarning("[{Name}] {Msg}", task.Name, record.DiagnosticMessage);
+                    return;
+                }
+
+                parts.Add(new RecordedPartInfo
+                {
+                    VideoPath = result.OutputPath,
+                    AudioPath = result.AudioOutputPath,
+                    BytesWritten = result.BytesWritten,
+                    DurationSeconds = result.Duration.TotalSeconds,
+                    RecordedAtUtc = DateTime.UtcNow
+                });
             }
 
-            if (result.Reason == RecordingStopReason.AuthOrTokenExpired)
-            {
-                record.Status = OneTimeTaskStatus.AuthFailed;
-                record.DiagnosticMessage = result.DiagnosticMessage ?? "回放下载鉴权失败";
-                await _taskStore.SaveAsync(record, ct);
-                await TryNotifyAsync(task, $"⚠️ [{task.Name}] 回放下载鉴权失败：{record.DiagnosticMessage}", ct);
-                return;
-            }
-
-            if (result.Reason == RecordingStopReason.DrmProtected)
-            {
-                record.Status = OneTimeTaskStatus.Failed;
-                record.DiagnosticMessage = result.DiagnosticMessage ?? "回放受 DRM 保护";
-                await _taskStore.SaveAsync(record, ct);
-                await TryNotifyAsync(task, $"❌ [{task.Name}] 无法下载回放：{record.DiagnosticMessage}", ct);
-                return;
-            }
-
-            // 网络中断可留在 Waiting 态等待下一轮自动断点续传（vod_chunks 已保留已完成分片）
-            record.Status = OneTimeTaskStatus.Waiting;
-            record.DiagnosticMessage = $"回放下载中途中断，将自动断点续传: {result.DiagnosticMessage}";
+            record.SetParts(parts);
+            record.Status = OneTimeTaskStatus.PostProcessing;
+            record.DiagnosticMessage = parts.Count > 1
+                ? $"全部 {parts.Count} 段回放下载完成，正在无损合并为唯一 MP4"
+                : "回放下载完成，正在封装为 MP4";
             await _taskStore.SaveAsync(record, ct);
-            _logger.LogWarning("[{Name}] {Msg}", task.Name, record.DiagnosticMessage);
+            await FinalizeTaskAsync(task, record, ct);
         }
 
         private async Task FinalizeTaskAsync(OneTimeTaskOptions task, OneTimeTaskRecord record, CancellationToken ct)
@@ -721,6 +791,16 @@ namespace LiveRecorder.NET.Services
             }
         }
 
+        private static Func<M3u8Segment, bool>? BuildSegmentFilter(string platformType)
+        {
+            if (string.Equals(platformType, "twitcasting_premier", StringComparison.OrdinalIgnoreCase))
+            {
+                // 过滤 TwitCasting HLS 中偶尔插入的 preroll 前贴片广告分片（对齐 streamlink 逻辑）
+                return seg => seg.Uri.AbsoluteUri.Contains("preroll-", StringComparison.OrdinalIgnoreCase);
+            }
+            return null;
+        }
+
         private static string GetTaskOutputDirectory(OneTimeTaskOptions task, OneTimeTaskRecord record)
         {
             var platformFolder = task.Type switch
@@ -748,17 +828,36 @@ namespace LiveRecorder.NET.Services
             return string.IsNullOrWhiteSpace(cleaned) ? "OneTimeTask" : cleaned;
         }
 
+        private string ComputeEffectiveAuthFingerprint(OneTimeTaskOptions task)
+        {
+            var baseFp = task.ComputeAuthFingerprint();
+            if (string.Equals(task.Type, "zaiko", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"{baseFp}|{_zaikoSessionManager.GetCurrentCredentialStamp(task)}";
+            }
+
+            if (string.Equals(task.Type, "twitcasting_premier", StringComparison.OrdinalIgnoreCase))
+            {
+                var (tcId, tcSs) = Plugins.OneTime.TwitcastingAuthHelper.ResolveCredentials(_configuration, task.TcId, task.TcSs);
+                return $"{baseFp}|{tcId}|{tcSs}";
+            }
+
+            return baseFp;
+        }
+
         private sealed class ActiveTaskWorker
         {
             private int _authChanged;
 
-            public ActiveTaskWorker(OneTimeTaskOptions options, CancellationTokenSource cts)
+            public ActiveTaskWorker(OneTimeTaskOptions options, CancellationTokenSource cts, string initialAuthFingerprint)
             {
                 Options = options;
                 Cts = cts;
+                LastAuthFingerprint = initialAuthFingerprint;
             }
 
             public OneTimeTaskOptions Options { get; set; }
+            public string LastAuthFingerprint { get; set; }
             public CancellationTokenSource Cts { get; }
             public Task LoopTask { get; set; } = Task.CompletedTask;
 
